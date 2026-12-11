@@ -7,7 +7,6 @@
 
 """Inference-only OpenCUA-7B model compatible with HuggingFace weights."""
 
-import typing
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -28,7 +27,6 @@ from vllm.multimodal.inputs import (
 )
 from vllm.multimodal.parse import MultiModalDataItems
 from vllm.multimodal.processing import (
-    BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
     PromptReplacement,
     PromptUpdate,
@@ -80,11 +78,6 @@ class OpenCUAProcessingInfo(Qwen2VLProcessingInfo):
 
 
 class OpenCUAProcessor(Qwen2VLProcessor):
-    @classmethod
-    def get_attributes(cls) -> list[str]:
-        # `__init__` builds the image and video processors from `vision_config`
-        return ["image_processor", "tokenizer", "video_processor"]
-
     def check_argument_for_proper_class(self, attribute_name: str, arg: object) -> None:
         if attribute_name == "tokenizer":
             return
@@ -185,13 +178,7 @@ class OpenCUAMultiModalProcessor(BaseMultiModalProcessor[OpenCUAProcessingInfo])
         ]
 
 
-if typing.TYPE_CHECKING:
-    _OpenCUADummyInputsBuilderBase = BaseDummyInputsBuilder[OpenCUAProcessingInfo]
-else:
-    _OpenCUADummyInputsBuilderBase = Qwen2VLDummyInputsBuilder
-
-
-class OpenCUADummyInputsBuilder(_OpenCUADummyInputsBuilderBase):
+class OpenCUADummyInputsBuilder(Qwen2VLDummyInputsBuilder):
     def get_dummy_text(self, mm_counts: Mapping[str, int]) -> str:
         num_images = mm_counts.get("image", 0)
 
@@ -233,7 +220,7 @@ class OpenCUAForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
         nn.Module.__init__(self)
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
-        multimodal_config = vllm_config.model_config.get_multimodal_config()
+        multimodal_config = vllm_config.model_config.multimodal_config
 
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
         self.config = config

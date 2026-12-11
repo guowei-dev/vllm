@@ -23,11 +23,10 @@ BADREQUEST_CASES = [
         "is greater than max_lora_rank",
     ),
     ("test_dora", {"use_dora": True}, "does not yet support DoRA"),
-    ("test_pissa", {"init_lora_weights": "pissa"}, "init_lora_weights='pissa'"),
     (
         "test_modules_to_save",
         {"modules_to_save": ["lm_head"]},
-        "Unsupported modules_to_save",
+        "only supports modules_to_save being None",
     ),
 ]
 
@@ -267,7 +266,10 @@ async def test_multiple_lora_adapters(
     for i in range(10):
         lora_tasks.append(asyncio.create_task(load_and_run_adapter(f"adapter_{i}")))
 
-    await asyncio.gather(*lora_tasks)
+    results, _ = await asyncio.wait(lora_tasks)
+
+    for r in results:
+        assert not isinstance(r, Exception), f"Got exception {r}"
 
 
 @pytest.mark.asyncio
@@ -360,8 +362,9 @@ async def test_beam_search_with_lora_adapters(
 
     lora_tasks = []
     for i in range(3):
-        lora_tasks.append(
-            asyncio.create_task(load_and_run_adapter(f"beam_adapter_{i}"))
-        )
+        lora_tasks.append(asyncio.create_task(load_and_run_adapter(f"adapter_{i}")))
 
-    await asyncio.gather(*lora_tasks)
+    results, _ = await asyncio.wait(lora_tasks)
+
+    for r in results:
+        assert not isinstance(r, Exception), f"Got exception {r}"

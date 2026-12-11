@@ -18,7 +18,7 @@
 # limitations under the License.
 """Inference-only LLaMA model compatible with HuggingFace weights."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 
 import torch
 from torch import nn
@@ -38,12 +38,12 @@ from vllm.model_executor.layers.attention import (
 )
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
-    GateLinear,
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -98,9 +98,11 @@ class Llama4MoE(nn.Module):
         self.ep_size = self.ep_group.size()
 
         intermediate_size_moe = config.intermediate_size
-        self.router = GateLinear(
+        self.router = ReplicatedLinear(
             config.hidden_size,
             config.num_local_experts,
+            bias=False,
+            quant_config=None,
             prefix=f"{prefix}.router",
         )
 
@@ -404,7 +406,8 @@ class Llama4Model(LlamaModel):
         expert_params_mapping: list[tuple[str, str, int, str]],
         fused: bool = True,
     ) -> bool:
-        """Load MoE expert weights.
+        """
+        Load MoE expert weights.
 
         Args:
             name: The name of the weight to load.
@@ -424,8 +427,8 @@ class Llama4Model(LlamaModel):
         Returns:
             True if loaded_weight is one of MoE weights and the MoE expert
             weights are loaded successfully, False otherwise.
-
         """
+
         # Whether the MoE expert weights are loaded successfully.
         expert_param_loaded = False
 
@@ -573,7 +576,6 @@ class Llama4Model(LlamaModel):
         params_dict = dict(self.named_parameters())
         # The module parameters that have been loaded.
         loaded_params: set[str] = set()
-        weight_loader: Callable[..., object]
 
         # Iterate over all the weights and load them into module parameters.
         for name, loaded_weight in weights:
@@ -610,10 +612,9 @@ class Llama4Model(LlamaModel):
                 # quant config's `get_cache_scale_mapper` does not cover
                 # (idempotent for names already renamed by the mapper).
                 if name.endswith("scale"):
-                    remapped_name = maybe_remap_kv_scale_name(name, params_dict)
-                    if remapped_name is None:
+                    name = maybe_remap_kv_scale_name(name, params_dict)
+                    if name is None:
                         continue
-                    name = remapped_name
 
                 # Load the weight into the module parameter with corresponding
                 # shard id and exit the for loop and the else block.

@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import itertools
 import multiprocessing
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import TYPE_CHECKING, NamedTuple
-
-import numpy as np
+from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
-from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
-from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
 from vllm.reasoning import ReasoningParserManager
 from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.utils.import_utils import LazyLoader
@@ -20,9 +17,10 @@ from vllm.v1.structured_output.backend_types import (
     StructuredOutputGrammar,
 )
 from vllm.v1.structured_output.backend_xgrammar import XgrammarBackend
-from vllm.v1.structured_output.utils import strip_speculative_padding
+from vllm.v1.structured_output.utils import maybe_wrap_mistral_common_tokenizer
 
 if TYPE_CHECKING:
+    import numpy as np
     import numpy.typing as npt
     import torch
 
@@ -35,27 +33,11 @@ else:
 logger = init_logger(__name__)
 
 
-class ConstraintBounds(NamedTuple):
-    """Where tokens start being fed to the grammar and being masked."""
-
-    grammar_start: int
-    constraint_start: int
-
-
-_CONSTRAINED_FROM_START = ConstraintBounds(0, 0)
-_NO_SPEC_TOKENS = ConstraintBounds(1, 1)
-
-
 class StructuredOutputManager:
     """Engine-level manager for structured output requests."""
 
     def __init__(self, vllm_config: VllmConfig):
         self.backend: StructuredOutputBackend | None = None
-        # FIXME(arpera):
-        # We store backend_name because
-        # currently we support only one backend per engine
-        # This is a known limitation
-        self.backend_name: str | None = None
         # We only store the class of the reasoner in the manager.
         # The parser instance is request-scoped because some reasoning parsers
         # depend on per-request chat-template kwargs.
@@ -94,8 +76,8 @@ class StructuredOutputManager:
             # of CPUs.
             max_workers = max(1, (multiprocessing.cpu_count() + 1) // 2)
             self.executor = ThreadPoolExecutor(max_workers=max_workers)
-            self.tokenizer = cached_tokenizer_from_config(
-                model_config=self.vllm_config.model_config
+            self.tokenizer = maybe_wrap_mistral_common_tokenizer(
+                cached_tokenizer_from_config(model_config=self.vllm_config.model_config)
             )
             reasoning_parser_plugin = (
                 self.vllm_config.structured_outputs_config.reasoning_parser_plugin
@@ -134,19 +116,10 @@ class StructuredOutputManager:
         if request.structured_output_request is None:
             return
 
-        sampling_params = request.sampling_params
-        assert sampling_params is not None
-        structured_outputs = sampling_params.structured_outputs
-        assert structured_outputs is not None
-        request_backend = structured_outputs._backend
-        assert request_backend is not None
-        if self.backend_name is not None and request_backend != self.backend_name:
-            raise VLLMValidationError(
-                "Structured output processing only supports one backend per engine. "
-                f"The engine is already using '{self.backend_name}', but this "
-                f"request resolved to '{request_backend}'. Configure "
-                "`structured_outputs_config.backend` explicitly or use schemas "
-                "supported by the initialized backend."
+        if TYPE_CHECKING:
+            assert (
+                request.sampling_params is not None
+                and request.sampling_params.structured_outputs is not None
             )
 
         # Initialize the backend the first time it is needed.
@@ -155,20 +128,22 @@ class StructuredOutputManager:
         # backends on a per-request basis in V1 (for now, anyway...).
         # _backend is set in Processor._validate_structured_output
         if self.backend is None:
+            assert request.sampling_params is not None
+            backend = request.sampling_params.structured_outputs._backend
             vocab_size = self.vllm_config.model_config.get_vocab_size()
-            if request_backend == "xgrammar":
+            if backend == "xgrammar":
                 self.backend = XgrammarBackend(
                     self.vllm_config,
                     tokenizer=self.tokenizer,
                     vocab_size=vocab_size,
                 )
-            elif request_backend == "guidance":
+            elif backend == "guidance":
                 self.backend = GuidanceBackend(
                     self.vllm_config,
                     tokenizer=self.tokenizer,
                     vocab_size=vocab_size,
                 )
-            elif request_backend == "outlines":
+            elif backend == "outlines":
                 from vllm.v1.structured_output.backend_outlines import OutlinesBackend
 
                 self.backend = OutlinesBackend(
@@ -176,7 +151,7 @@ class StructuredOutputManager:
                     tokenizer=self.tokenizer,
                     vocab_size=vocab_size,
                 )
-            elif request_backend == "lm-format-enforcer":
+            elif backend == "lm-format-enforcer":
                 from vllm.v1.structured_output.backend_lm_format_enforcer import (  # noqa: E501
                     LMFormatEnforcerBackend,
                 )
@@ -187,10 +162,7 @@ class StructuredOutputManager:
                     vocab_size=vocab_size,
                 )
             else:
-                raise ValueError(
-                    f"Unsupported structured output backend: {request_backend}"
-                )
-            self.backend_name = request_backend
+                raise ValueError(f"Unsupported structured output backend: {backend}")
 
         grammar: Future[StructuredOutputGrammar] | StructuredOutputGrammar
         if self._use_async_grammar_compilation:
@@ -228,16 +200,10 @@ class StructuredOutputManager:
             raise
 
     def _fill_bitmasks(
-        self,
-        batch: Iterable[tuple[StructuredOutputGrammar, int, bool, tuple[int, ...]]],
+        self, batch: Iterable[tuple[StructuredOutputGrammar, int, bool]]
     ) -> None:
-        """Fill one bitmask row per entry.
-
-        A row the grammar does not constrain allows every token except
-        `masked_ids`, the implicit reasoning ends masked while reasoning.
-        """
         assert self._grammar_bitmask is not None
-        for grammar, index, apply_bitmask, masked_ids in batch:
+        for grammar, index, apply_bitmask in batch:
             if apply_bitmask and not grammar.is_terminated():
                 grammar.fill_bitmask(self._grammar_bitmask, index)
             else:
@@ -245,139 +211,11 @@ class StructuredOutputManager:
                 # reset the relevant part of the bitmask for consequent
                 # requests here.
                 self._grammar_bitmask[index].fill_(self._full_mask)
-                if masked_ids:
-                    row = self._grammar_bitmask[index].numpy().view(np.uint32)
-                    for token_id in masked_ids:
-                        row[token_id >> 5] &= ~np.uint32(1 << (token_id & 31))
 
     def _async_submit_fill_bitmask(
-        self, batch: list[tuple[StructuredOutputGrammar, int, bool, tuple[int, ...]]]
+        self, batch: list[tuple[StructuredOutputGrammar, int, bool]]
     ) -> Future:
         return self.executor_for_fillmask.submit(self._fill_bitmasks, batch)
-
-    def _masked_reasoning_ends(self, request: "Request") -> tuple[int, ...]:
-        """Implicit reasoning-end tokens the grammar rejects as first content.
-
-        Such a token (e.g. a tool-call start) ends reasoning and is also the
-        first content token, so sampling one where the grammar cannot start
-        with it would make the output invalid. These stay masked while the
-        request reasons. The grammar does not advance before reasoning ends,
-        so the set is fixed per request.
-        """
-        structured_req = request.structured_output_request
-        assert structured_req is not None
-        if structured_req.masked_reasoning_end_ids is None:
-            masked: tuple[int, ...] = ()
-            reasoner = self._get_reasoner(request)
-            if isinstance(reasoner, ParserEngineReasoningAdapter):
-                grammar = structured_req.grammar
-                assert isinstance(grammar, StructuredOutputGrammar)
-                masked = tuple(
-                    token_id
-                    for token_id in sorted(reasoner.implicit_reasoning_end_token_ids)
-                    if not grammar.validate_tokens([token_id])
-                )
-            structured_req.masked_reasoning_end_ids = masked
-        return structured_req.masked_reasoning_end_ids
-
-    def _get_constraint_bounds(
-        self,
-        request: "Request",
-        spec_tokens: Sequence[int],
-        spec_tokens_committed: bool = False,
-    ) -> ConstraintBounds:
-        """Return the index into `spec_tokens` where tokens should start being
-        constrained by the grammar.
-        Assumes `spec_tokens` are stripped of -1 padding tokens.
-        Returns `len(spec_tokens) + 1` if no token should be constrained after
-        accepting all `spec_tokens`.
-        This is `constraint_start`; `grammar_start` is one less if reasoning ends
-        implicitly on a content token (e.g. a tool-call start).
-
-        `spec_tokens_committed` is True if spec_tokens is already in
-        `request.all_token_ids`.
-        """
-        if self.enable_in_reasoning:
-            return _CONSTRAINED_FROM_START
-
-        structured_req = request.structured_output_request
-        assert structured_req is not None
-        if structured_req.reasoning_ended:
-            return _CONSTRAINED_FROM_START
-
-        reasoner = self._get_reasoner(request)
-        if reasoner is None:
-            return _CONSTRAINED_FROM_START
-
-        if structured_req.reasoning_ended is None:
-            # This should be removed here, but since `openai_gptoss`
-            # is an independent code path, it is kept for now.
-            # After unifying the `openai_gptoss` and non-`openai_gptoss` styles,
-            # it can be removed.
-            if reasoner.is_reasoning_end(request.prompt_token_ids or []):
-                return _CONSTRAINED_FROM_START
-            structured_req.reasoning_ended = False
-
-        num_spec_tokens = len(spec_tokens)
-        if num_spec_tokens <= 0:
-            return _NO_SPEC_TOKENS
-
-        # Engine-based parsers also report whether the end token is content.
-        if (
-            isinstance(reasoner, ParserEngineReasoningAdapter)
-            and reasoner.reasoning_end_token_ids
-        ):
-            end = reasoner.find_reasoning_end(spec_tokens)
-            if end is not None:
-                constraint_start = end.offset + 1
-                if end.implicit:
-                    return ConstraintBounds(end.offset, constraint_start)
-                return ConstraintBounds(constraint_start, constraint_start)
-
-        # Fallback: the grammar starts after the end token.
-        # TODO: Build a read-only Sequence view over all_token_ids
-        # instead of copying the entire all_token_ids into input_ids.
-        if spec_tokens_committed:
-            if not spec_tokens or not reasoner.is_reasoning_end_streaming(
-                request.all_token_ids, spec_tokens
-            ):
-                return ConstraintBounds(num_spec_tokens + 1, num_spec_tokens + 1)
-
-            input_ids = request.all_token_ids.copy()
-            delta_ids = list(spec_tokens)
-        else:
-            input_ids = request.all_token_ids.copy()
-            input_ids.extend(spec_tokens)
-            if not reasoner.is_reasoning_end_streaming(input_ids, spec_tokens):
-                return ConstraintBounds(num_spec_tokens + 1, num_spec_tokens + 1)
-            delta_ids = list(spec_tokens)
-
-        for i in range(num_spec_tokens - 1, 0, -1):
-            input_ids.pop()
-            delta_ids.pop()
-            if not reasoner.is_reasoning_end_streaming(input_ids, delta_ids):
-                return ConstraintBounds(i + 1, i + 1)
-        return ConstraintBounds(1, 1)
-
-    def validate_tokens(self, request: "Request", spec_tokens: list[int]) -> list[int]:
-        """Return the longest unconstrained or grammar-valid prefix of `spec_tokens`."""
-        if not request.use_structured_output:
-            return spec_tokens
-
-        spec_tokens = strip_speculative_padding(spec_tokens)
-        grammar_start, _ = self._get_constraint_bounds(request, spec_tokens)
-        if grammar_start >= len(spec_tokens):
-            return spec_tokens
-
-        structured_req = request.structured_output_request
-        if TYPE_CHECKING:
-            assert structured_req is not None
-        grammar = structured_req.grammar
-        if TYPE_CHECKING:
-            assert isinstance(grammar, StructuredOutputGrammar)
-        prefix = spec_tokens[:grammar_start]
-        validated = grammar.validate_tokens(spec_tokens[grammar_start:])
-        return prefix + validated
 
     def grammar_bitmask(
         self,
@@ -391,8 +229,6 @@ class StructuredOutputManager:
 
         # Covers both speculative decoding and diffusion LLMs (canvas_length).
         max_num_spec_tokens = self.vllm_config.num_speculative_tokens
-        is_diffusion = self.vllm_config.model_config.is_diffusion
-        mask_stride = max_num_spec_tokens + (0 if is_diffusion else 1)
 
         if self._grammar_bitmask is None:
             assert self.backend is not None
@@ -408,7 +244,7 @@ class StructuredOutputManager:
         # Generate a batched bitmask for all structured output requests.
         # When speculative decoding is enabled, we need to include multiple
         # masks for each request, one for each possible bonus token position.
-        # Each request owns a fixed-width block of `mask_stride` rows.
+        # These are stored inline in the tensor and unpacked by the gpu runner.
         cumulative_index = 0
 
         # Optimized parallel filling of bitmasks for
@@ -428,13 +264,8 @@ class StructuredOutputManager:
                 if TYPE_CHECKING:
                     assert isinstance(grammar, StructuredOutputGrammar)
 
-                apply_bitmask = (
-                    self._get_constraint_bounds(request, ()).constraint_start == 0
-                )
-                masked_ids = (
-                    () if apply_bitmask else self._masked_reasoning_ends(request)
-                )
-                batch.append((grammar, cumulative_index, apply_bitmask, masked_ids))
+                apply_bitmask = self.should_fill_bitmask(request)
+                batch.append((grammar, cumulative_index, apply_bitmask))
                 if len(batch) == self.fill_bitmask_parallel_batch_size:
                     promises.append(self._async_submit_fill_bitmask(batch))
                     batch = []
@@ -448,8 +279,7 @@ class StructuredOutputManager:
                 promise.result()
         else:
             # Fallback to serial filling of bitmasks for small-batch-size cases
-            for grammar_idx, req_id in enumerate(structured_output_request_ids):
-                cumulative_index = grammar_idx * mask_stride
+            for req_id in structured_output_request_ids:
                 request = requests[req_id]
                 structured_output_request = request.structured_output_request
 
@@ -458,109 +288,216 @@ class StructuredOutputManager:
                 grammar = structured_output_request.grammar
                 if TYPE_CHECKING:
                     assert isinstance(grammar, StructuredOutputGrammar)
+                apply_bitmask = self.should_fill_bitmask(request)
 
-                req_tokens = scheduled_spec_decode_tokens.get(req_id, list())
-                grammar_start, constraint_start = self._get_constraint_bounds(
-                    request, strip_speculative_padding(req_tokens)
-                )
-                # Rows before constraint_start are still reasoning.
-                masked_ids = (
-                    self._masked_reasoning_ends(request) if constraint_start else ()
-                )
+                reasoner = None if apply_bitmask else self._get_reasoner(request)
+                detect_reasoning_end = reasoner is not None
+                simulated_buf: list[int] | None = None
+                history_len = 0
+
                 state_advancements = 0
-                seen_padding = False
-                # Row filled from the last valid grammar state before a draft
-                # was rejected; later rows reuse it rather than unconstraining.
-                failed_index: int | None = None
-                bitmask = self._grammar_bitmask
+                post_reasoning_end_in_window = False
+                req_tokens = scheduled_spec_decode_tokens.get(req_id, ())
                 for i, token in enumerate(req_tokens):
-                    if failed_index is not None:
-                        bitmask[cumulative_index].copy_(bitmask[failed_index])
-                        cumulative_index += 1
-                        continue
-                    apply_bitmask = not seen_padding and i >= constraint_start
-                    reasoning = not seen_padding and i < constraint_start
-                    row_masked = masked_ids if reasoning else ()
-                    self._fill_bitmasks(
-                        ((grammar, cumulative_index, apply_bitmask, row_masked),)
-                    )
+                    self._fill_bitmasks(((grammar, cumulative_index, apply_bitmask),))
+                    advance_grammar = apply_bitmask
                     if token == -1:
-                        seen_padding = True
-                    elif not seen_padding and i >= grammar_start:
-                        if not grammar.is_terminated() and grammar.accept_tokens(
-                            req_id, [token]
-                        ):
-                            state_advancements += 1
+                        apply_bitmask = False
+                        advance_grammar = False
+                    elif (
+                        detect_reasoning_end
+                        and reasoner is not None
+                        and not apply_bitmask
+                    ):
+                        if simulated_buf is None:
+                            history = list(request.all_token_ids)
+                            history_len = len(history)
+                            simulated_buf = history + list(req_tokens)
+                        simulated = simulated_buf[: history_len + i + 1]
+                        if reasoner.is_reasoning_end_streaming(simulated, [token]):
+                            # Reasoning ended mid-window. Constrain the rest
+                            # of the window via bitmask. Skip grammar advance
+                            # through the marker (it is reasoning content);
+                            # try to advance through subsequent drafts so the
+                            # next bitmask row reflects the post-advance state,
+                            # but tolerate rejection since those drafts predate
+                            # the bitmask and are not guaranteed valid.
+                            apply_bitmask = True
+                            advance_grammar = False
+                            post_reasoning_end_in_window = True
+                    if advance_grammar and not grammar.is_terminated():
+                        if post_reasoning_end_in_window:
+                            accepted = bool(grammar.validate_tokens([token]))
+                            if accepted:
+                                accepted = grammar.accept_tokens(req_id, [token])
                         else:
-                            failed_index = cumulative_index
-                            logger.error(
-                                "Unexpected: grammar terminated or rejected draft "
-                                "token %s for request %s during bitmask fill.",
-                                token,
-                                req_id,
+                            accepted = grammar.accept_tokens(req_id, [token])
+                        if accepted:
+                            state_advancements += 1
+                        elif not post_reasoning_end_in_window:
+                            raise AssertionError(
+                                (token, req_id, scheduled_spec_decode_tokens)
                             )
                     cumulative_index += 1
-
                 # Diffusion LLMs don't sample a bonus token after the
                 # scheduled positions, so skip its bitmask in that case.
-                if not (is_diffusion and req_tokens):
-                    if failed_index is not None:
-                        bitmask[cumulative_index].copy_(bitmask[failed_index])
-                    else:
-                        bonus_apply = not seen_padding and constraint_start <= len(
-                            req_tokens
-                        )
-                        bonus_reasoning = not seen_padding and not bonus_apply
-                        bonus_masked = masked_ids if bonus_reasoning else ()
-                        self._fill_bitmasks(
-                            ((grammar, cumulative_index, bonus_apply, bonus_masked),)
-                        )
+                if not (self.vllm_config.model_config.is_diffusion and req_tokens):
+                    # bonus_apply must be True when the bonus-row position
+                    # should be grammar-constrained. Two triggers:
+                    # - should_fill_bitmask(request): reasoning was already
+                    #   over at step start (or no reasoner /
+                    #   enable_in_reasoning).
+                    # - apply_bitmask: reasoning ended mid-window in this
+                    #   call and was flipped True after the marker;
+                    #   should_fill_bitmask still returns False here because
+                    #   reasoning_ended is only persisted later by
+                    #   should_advance.
+                    bonus_apply = self.should_fill_bitmask(request) or apply_bitmask
+                    self._fill_bitmasks(((grammar, cumulative_index, bonus_apply),))
                     cumulative_index += 1
-
                 if state_advancements > 0:
                     grammar.rollback(state_advancements)
 
         bitmask_tensor = self._grammar_bitmask
-        num_masks = len(structured_output_request_ids) * mask_stride
-        if num_masks < bitmask_tensor.shape[0]:
-            bitmask_tensor = bitmask_tensor[:num_masks]
+        if cumulative_index < bitmask_tensor.shape[0]:
+            bitmask_tensor = bitmask_tensor[:cumulative_index]
 
         # After finishing with the xgrammar operations, we convert to
         # np.ndarray, because that is much more efficient for serialization
         # and deserialization when sending this to the GPU workers.
         return bitmask_tensor.numpy()
 
-    def accept_tokens(self, request: "Request", new_token_ids: list[int]) -> bool:
-        """Advance grammar with accepted tokens. Returns False on rejection."""
-        if not request.use_structured_output or not new_token_ids:
-            return True
-
+    def should_fill_bitmask(self, request: "Request") -> bool:
+        # NOTE (Hanchen) if enable_in_reasoning is True, it means that
+        # the model needs to be constrained in reasoning. So we should always
+        # enable the bitmask filling.
         structured_req = request.structured_output_request
-        if TYPE_CHECKING:
-            assert structured_req is not None
-        grammar = structured_req.grammar
-        if TYPE_CHECKING:
-            assert isinstance(grammar, StructuredOutputGrammar)
-
-        grammar_start, _ = self._get_constraint_bounds(
-            request, new_token_ids, spec_tokens_committed=True
-        )
-        # Early return only when no reasoning-end token is present.
-        # Otherwise, latch structured_req.reasoning_ended.
-        if grammar_start > len(new_token_ids):
+        if self.enable_in_reasoning or (
+            structured_req is not None and structured_req.reasoning_ended is True
+        ):
             return True
-        structured_req.reasoning_ended = True
-        return grammar.accept_tokens(request.request_id, new_token_ids[grammar_start:])
+
+        reasoner = self._get_reasoner(request)
+        if reasoner is not None:
+            assert structured_req is not None
+            if structured_req.reasoning_ended is None:
+                # This should be removed here, but since `openai_gptoss`
+                # is an independent code path, it is kept for now.
+                # After unifying the `openai_gptoss` and non-`openai_gptoss` styles,
+                # it can be removed.
+                structured_req.reasoning_ended = reasoner.is_reasoning_end(
+                    request.prompt_token_ids or []
+                )
+            return structured_req.reasoning_ended
+        return True
+
+    def should_advance(
+        self,
+        request: "Request",
+        new_token_ids: list[int] | None = None,
+    ) -> bool:
+        if not request.use_structured_output:
+            return False
+
+        # To determine whether we can advance the FSM.
+        # Supports thinking usage where we skip the reasoning components.
+        if TYPE_CHECKING:
+            assert request.structured_output_request is not None
+            assert request.structured_output_request.grammar is not None
+        structured_req = request.structured_output_request
+        if self.enable_in_reasoning or (
+            structured_req is not None and structured_req.reasoning_ended is True
+        ):
+            return True
+
+        # by default, we should always advance
+        # for cases that don't use thinking mode.
+        reasoner = self._get_reasoner(request)
+        if reasoner is None:
+            return True
+
+        assert structured_req is not None
+
+        # Check if reasoning ends in *this* step.
+        # When the caller passes new_token_ids (the tokens that were just
+        # appended this step), use it directly as the delta window. The
+        # placeholder-derived fallback assumes num_output_placeholders ==
+        # len(new_token_ids), which breaks under async scheduling + spec
+        # decode when some drafts are rejected (#43388): the placeholder
+        # count remains > 0 after the step and the computed delta window
+        # starts past the reasoning-end marker.
+        all_token_ids = request.all_token_ids
+        if new_token_ids:
+            # The tokens were already appended this step, so the step window
+            # starts exactly len(new_token_ids) from the end.
+            start = len(all_token_ids) - len(new_token_ids)
+            delta_ids: Iterable[int] = new_token_ids
+        else:
+            delta_from = request.num_computed_tokens - request.num_output_placeholders
+            start = (
+                delta_from
+                if delta_from >= 0
+                else max(len(all_token_ids) + delta_from, 0)
+            )
+            delta_ids = itertools.islice(all_token_ids, start, None)
+        if reasoner.is_reasoning_end_streaming(all_token_ids, delta_ids):
+            structured_req.reasoning_ended = True
+
+            # Record the boundary so the scheduler can exclude reasoning tokens.
+            end_index = self._find_reasoning_end_index(reasoner, all_token_ids, start)
+
+            structured_req.reasoning_end_token_index = end_index
+            return True
+
+        return False
+
+    @staticmethod
+    def _find_reasoning_end_index(
+        reasoner: "ReasoningParser", all_token_ids: Sequence[int], start: int
+    ) -> int:
+        """Locates the last reasoning token within ``all_token_ids[start:]``.
+
+        Returns:
+            The absolute index of the token at which
+            ``is_reasoning_end_streaming`` first fires. Falls back to the
+            final index when no single token triggers the detection (e.g.
+            a multi-token marker only recognized on the full delta), which
+            conservatively treats the whole step as reasoning content.
+        """
+        prefix = list(itertools.islice(all_token_ids, start))
+        for idx in range(start, len(all_token_ids)):
+            token = all_token_ids[idx]
+            prefix.append(token)
+            if reasoner.is_reasoning_end_streaming(prefix, [token]):
+                return idx
+        return len(all_token_ids) - 1
+
+    def trim_reasoning_for_advance(
+        self, request: "Request", new_token_ids: list[int]
+    ) -> list[int]:
+        """Drops reasoning content from tokens about to advance the grammar.
+
+        When reasoning ends mid-step (see should_advance), the step's output
+        still contains reasoning tokens up to and including the end marker.
+        Those are not grammar content: feeding them to accept_tokens makes
+        the grammar reject the marker and kills the request (#44006).
+
+        Returns:
+            The suffix of ``new_token_ids`` that follows the reasoning-end
+            marker. Steps fully after the boundary are returned unchanged.
+        """
+        structured_req = request.structured_output_request
+        if structured_req is None:
+            return new_token_ids
+        end_idx = structured_req.reasoning_end_token_index
+        if end_idx is None:
+            return new_token_ids
+        first_idx = len(request.all_token_ids) - len(new_token_ids)
+        num_reasoning = end_idx + 1 - first_idx
+        if num_reasoning <= 0:
+            return new_token_ids
+        return new_token_ids[num_reasoning:]
 
     def clear_backend(self) -> None:
-        # Finish tasks that can still use the backend before releasing it.
-        if not self.vllm_config.model_config.skip_tokenizer_init:
-            self.executor.shutdown(wait=True, cancel_futures=True)
-        if (
-            self.fill_bitmask_parallel_threshold
-            < self.vllm_config.scheduler_config.max_num_seqs
-        ):
-            self.executor_for_fillmask.shutdown(wait=True, cancel_futures=True)
         if self.backend is not None:
             self.backend.destroy()
-            self.backend = None

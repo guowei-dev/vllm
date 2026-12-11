@@ -41,7 +41,7 @@ from vllm.model_executor.models.utils import (
 from vllm.sequence import IntermediateTensors
 
 from .bert_with_rope import BertWithRope, JinaRobertaModel
-from .interfaces import SupportsCrossEncoding, SupportsLoRA
+from .interfaces import SupportsCrossEncoding
 from .interfaces_base import attn_type, default_pooling_type
 
 
@@ -117,8 +117,6 @@ class RobertaClassificationHead(nn.Module):
 class RobertaEmbeddingModel(BertEmbeddingModel):
     """A model that uses Roberta to provide embedding functionalities."""
 
-    embedding_class: type[nn.Module] = RobertaEmbedding
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.padding_idx: int = vllm_config.model_config.hf_config.pad_token_id
@@ -141,14 +139,11 @@ class RobertaEmbeddingModel(BertEmbeddingModel):
         self, vllm_config: VllmConfig, prefix: str = ""
     ) -> BertModel | BertWithRope:
         hf_config = vllm_config.model_config.hf_config
+        kwargs = dict(vllm_config=vllm_config, prefix=prefix)
         if getattr(hf_config, "position_embedding_type", "absolute") == "absolute":
-            return BertModel(
-                vllm_config=vllm_config,
-                prefix=prefix,
-                embedding_class=self.embedding_class,
-            )
+            return BertModel(**kwargs, embedding_class=RobertaEmbedding)
         else:
-            return JinaRobertaModel(vllm_config=vllm_config, prefix=prefix)
+            return JinaRobertaModel(**kwargs)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         weights_list = list(weights)
@@ -268,7 +263,7 @@ class BgeM3EmbeddingModel(RobertaEmbeddingModel):
 
 
 @default_pooling_type(seq_pooling_type="CLS")
-class RobertaForSequenceClassification(nn.Module, SupportsCrossEncoding, SupportsLoRA):
+class RobertaForSequenceClassification(nn.Module, SupportsCrossEncoding):
     """A model that uses Roberta to provide embedding functionalities.
 
     This class encapsulates the BertModel and provides an interface for
@@ -277,11 +272,9 @@ class RobertaForSequenceClassification(nn.Module, SupportsCrossEncoding, Support
     Attributes:
         roberta: An instance of BertModel used for forward operations.
         _pooler: An instance of Pooler used for pooling operations.
-
     """
 
     is_pooling_model = True
-    packed_modules_mapping = {"qkv_proj": ["query", "key", "value"]}
     jina_to_vllm_mapper = WeightsMapper(
         orig_to_new_substr={
             "emb_ln": "embeddings.LayerNorm",
@@ -295,19 +288,16 @@ class RobertaForSequenceClassification(nn.Module, SupportsCrossEncoding, Support
         }
     )
 
-    embedding_class: type[nn.Module] = RobertaEmbedding
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
-        self.config = config
-        self.padding_idx: int = config.pad_token_id
+        self.padding_idx: int = vllm_config.model_config.hf_config.pad_token_id
 
         self.num_labels = config.num_labels
         self.roberta = BertModel(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "bert"),
-            embedding_class=self.embedding_class,
+            embedding_class=RobertaEmbedding,
         )
         self.classifier = RobertaClassificationHead(vllm_config.model_config)
 
@@ -359,7 +349,6 @@ class RobertaForTokenClassification(nn.Module):
     """
 
     is_pooling_model = True
-    embedding_class: type[nn.Module] = RobertaEmbedding
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -369,7 +358,7 @@ class RobertaForTokenClassification(nn.Module):
         self.roberta = BertModel(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "roberta"),
-            embedding_class=self.embedding_class,
+            embedding_class=RobertaEmbedding,
         )
         self.classifier = nn.Linear(
             config.hidden_size, config.num_labels, dtype=self.head_dtype

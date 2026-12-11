@@ -17,10 +17,9 @@ log) and vLLM continues to boot normally.
 
 Even when the SDK is installed, :func:`attach_router` also requires
 ``VLLM_ENABLE_COHERE_API=1`` in the environment before it will expose
-the chat route. The render route additionally requires scale-out
-endpoints to be enabled, i.e. ``--enable-scale-out`` or
-``--tokens-only``. These gates keep unrelated deployments from
-accidentally exposing the APIs.
+the routes. This keeps non-Cohere deployments that pull in the SDK for
+unrelated reasons (e.g. test dependencies) from accidentally exposing
+the api.
 
 Note: the handlers must live at module scope (not inside
 ``attach_router``) so that FastAPI's ``typing.get_type_hints`` resolves
@@ -40,9 +39,6 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 import vllm.envs as envs
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.entrypoints.serve.exception_handling.error_response import (
-    create_error_response,
-)
 from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
 from vllm.entrypoints.serve.utils.api_utils import (
     load_aware_call,
@@ -75,7 +71,6 @@ if _SDK_AVAILABLE:
     from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateRequest
 
     router = APIRouter()
-    render_router = APIRouter()
 
     def _serving(request: Request) -> CohereServingChatV2 | None:
         return getattr(request.app.state, "cohere_serving_chat_v2", None)
@@ -141,9 +136,15 @@ if _SDK_AVAILABLE:
 
         try:
             result = await handler.create_chat_v2(request, raw_request)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - report as 500 for parity
             logger.exception("Error in /cohere/v2/chat: %s", e)
-            return _error_response(create_error_response(e), raw_request)
+            return JSONResponse(
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
+                content=CohereError(
+                    message=sanitize_message(str(e)),
+                    id=_request_id(raw_request),
+                ).model_dump(exclude_none=True),
+            )
 
         match result:
             case ErrorResponse():
@@ -153,7 +154,7 @@ if _SDK_AVAILABLE:
             case _:
                 return StreamingResponse(content=result, media_type="text/event-stream")
 
-    @render_router.post(
+    @router.post(
         "/cohere/v2/chat/render",
         dependencies=[Depends(validate_json_request)],
         response_model=GenerateRequest,
@@ -190,23 +191,19 @@ if _SDK_AVAILABLE:
 
         try:
             chat_request = handler.to_chat_completion_request(request)
-            # Derender mode returns no citations: the position-to-source
-            # map can't go over JSON.
-            result = await render_handler.render_chat_request(
-                chat_request,
-                engine_chat_template_kwargs=handler._engine_chat_template_kwargs,
-            )
-        except Exception as e:
+            result = await render_handler.render_chat_request(chat_request)
+        except Exception as e:  # noqa: BLE001 - report as 500 for parity
             logger.exception("Error in /cohere/v2/chat/render: %s", e)
-            return _error_response(create_error_response(e), raw_request)
+            return JSONResponse(
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
+                content=CohereError(
+                    message=sanitize_message(str(e)),
+                    id=_request_id(raw_request),
+                ).model_dump(exclude_none=True),
+            )
 
         if isinstance(result, ErrorResponse):
             return _error_response(result, raw_request)
-
-        if (kwargs := result.reasoning_parser_kwargs) is not None:
-            kwargs.chat_template_kwargs = handler._engine_chat_template_kwargs(
-                kwargs.chat_template_kwargs
-            )
 
         return JSONResponse(content=result.model_dump())
 
@@ -276,7 +273,7 @@ if _SDK_AVAILABLE:
 
 
 def attach_router(app: FastAPI) -> None:
-    """Register the enabled ``/cohere/v2/chat`` routes on ``app``.
+    """Register the ``/cohere/v2/chat`` routes on ``app``.
 
     No-op when either:
 
@@ -308,7 +305,4 @@ def attach_router(app: FastAPI) -> None:
         )
         return
     app.include_router(router)
-    args = getattr(app.state, "args", None)
-    if getattr(args, "enable_scale_out", False) or getattr(args, "tokens_only", False):
-        app.include_router(render_router)
     app.add_middleware(CohereErrorEnvelopeMiddleware)

@@ -64,9 +64,7 @@ import math
 from collections.abc import Mapping, Sequence
 
 from vllm.config import VllmConfig
-from vllm.inputs import MultiModalHashes
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.inputs import MultiModalKwargsItems
 from vllm.multimodal.parse import (
     ImageEmbeddingItems,
@@ -77,7 +75,7 @@ from vllm.multimodal.parse import (
 from vllm.multimodal.processing import PromptReplacement, PromptUpdate
 from vllm.multimodal.processing.context import TimingContext
 from vllm.multimodal.processing.inputs import ProcessorInputs
-from vllm.multimodal.processing.processor import MultiModalProcessingResult
+from vllm.multimodal.processing.processor import MultiModalProcessingInfo
 from vllm.transformers_utils.processors.deepseek_ocr import (
     BASE_SIZE,
     CROP_MODE,
@@ -164,8 +162,10 @@ class UnlimitedOCRProcessingInfo(DeepseekOCRProcessingInfo):
         return global_views_tokens + local_views_tokens + 1
 
     def get_image_size_with_most_features(self) -> ImageSize:
-        # A vertical grid maximizes both crop count and newline tokens.
-        return ImageSize(width=IMAGE_SIZE, height=IMAGE_SIZE * _UNLIMITED_OCR_MAX_CROPS)
+        # With max_crops=32, the widest possible grid is 4×8 (aspect ratio 1:2).
+        # A 2560×5120 image (4×640 × 8×640) selects exactly 4×8=32 tiles and
+        # produces the maximum token count.
+        return ImageSize(width=640 * 4, height=640 * 8)
 
 
 class UnlimitedOCRMultiModalProcessor(DeepseekOCRMultiModalProcessor):
@@ -188,9 +188,6 @@ class UnlimitedOCRMultiModalProcessor(DeepseekOCRMultiModalProcessor):
     ) -> Sequence[PromptUpdate]:
         hf_processor = self.info.get_hf_processor(**hf_processor_mm_kwargs)
 
-        mm_kwargs = self.info.ctx.get_merged_mm_kwargs(hf_processor_mm_kwargs)
-        crop_mode = mm_kwargs.get("crop_mode", CROP_MODE)
-
         image_token_id = hf_processor.image_token_id
         assert isinstance(image_token_id, int)
 
@@ -202,13 +199,12 @@ class UnlimitedOCRMultiModalProcessor(DeepseekOCRMultiModalProcessor):
             if isinstance(images, ImageEmbeddingItems):
                 num_image_tokens = images.get_feature_size(item_idx)
             else:
-                assert isinstance(images, ImageProcessorItems)
                 size = images.get_image_size(item_idx)
 
                 # Disable crop mode for multi-image input.
                 # UnlimitedOCRProcessor.tokenize_with_images applies the same
                 # fallback, so both paths must agree on the effective crop flag.
-                effective_cropping = bool(crop_mode) and len(images) == 1
+                effective_cropping = CROP_MODE and len(images) == 1
 
                 num_image_tokens = self.info.get_num_image_tokens(
                     image_width=size.width,
@@ -225,28 +221,11 @@ class UnlimitedOCRMultiModalProcessor(DeepseekOCRMultiModalProcessor):
             )
         ]
 
-    def _get_mm_hashes(self, inputs: ProcessorInputs) -> MultiModalHashes:
-        hashes = dict(super()._get_mm_hashes(inputs))
-        images = inputs.mm_data_items.get("image")
-        if isinstance(images, ImageProcessorItems):
-            mm_kwargs = self.info.ctx.get_merged_mm_kwargs(
-                inputs.hf_processor_mm_kwargs
-            )
-            cropping = len(images) == 1 and bool(mm_kwargs.get("crop_mode", CROP_MODE))
-            algorithm = self.info.ctx.get_mm_config().mm_hasher_algorithm
-            hashes["image"] = [
-                MultiModalHasher.hash_kwargs(
-                    algorithm, mm_hash=mm_hash, cropping=cropping
-                )
-                for mm_hash in hashes["image"]
-            ]
-        return hashes
-
     def _cached_apply_hf_processor(
         self,
         inputs: ProcessorInputs,
         timing_ctx: TimingContext,
-    ) -> MultiModalProcessingResult:
+    ) -> MultiModalProcessingInfo:
         # The processor logic differs for single-image (crop) vs multi-image
         # (no crop) requests. The processing cache assumes per-item output is
         # invariant of how many images are passed per prompt, so we only cache

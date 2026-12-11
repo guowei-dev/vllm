@@ -26,11 +26,10 @@
 
 import math
 from collections.abc import Iterable
-from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
-from transformers import PreTrainedConfig
+from transformers import PretrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
@@ -56,19 +55,11 @@ from .utils import (
     process_eagle_weight,
 )
 
-if TYPE_CHECKING:
-
-    class _EagleMiniCPMSupportsPP:
-        pass
-
-else:
-    _EagleMiniCPMSupportsPP = SupportsPP
-
 
 class EagleMiniCPMDecoderLayer(nn.Module):
     def __init__(
         self,
-        config: PreTrainedConfig,
+        config: PretrainedConfig,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
@@ -158,9 +149,7 @@ class EagleMiniCPMModel(nn.Module):
     ):
         super().__init__()
 
-        speculative_config = vllm_config.speculative_config
-        assert speculative_config is not None
-        config = speculative_config.draft_model_config.hf_config
+        config = vllm_config.speculative_config.draft_model_config.hf_config
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
 
@@ -189,7 +178,7 @@ class EagleMiniCPMModel(nn.Module):
     def _init_layers(
         self,
         prefix: str,
-        config: PreTrainedConfig,
+        config: PretrainedConfig,
         cache_config: CacheConfig | None,
         quant_config: QuantizationConfig | None,
         start_layer: int,
@@ -302,9 +291,7 @@ class EagleMiniCPMModel(nn.Module):
         return loaded_params
 
 
-class EagleMiniCPMForCausalLM(
-    nn.Module, SupportsLoRA, _EagleMiniCPMSupportsPP, SupportsEagle
-):
+class EagleMiniCPMForCausalLM(nn.Module, SupportsLoRA, SupportsPP, SupportsEagle):
     packed_modules_mapping = {
         "qkv_proj": [
             "q_proj",
@@ -325,9 +312,7 @@ class EagleMiniCPMForCausalLM(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
-        speculative_config = vllm_config.speculative_config
-        assert speculative_config is not None
-        config = speculative_config.draft_model_config.hf_config
+        config = vllm_config.speculative_config.draft_model_config.hf_config
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
 

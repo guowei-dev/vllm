@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""HF3FS Metadata Server with key-based organization."""
+"""
+HF3FS Metadata Server with key-based organization.
+"""
 
 import argparse
 import logging
@@ -8,7 +10,15 @@ import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
-import orjson
+try:
+    import orjson
+
+    HAS_ORJSON = True
+except ImportError:
+    import json as orjson  # type: ignore
+
+    HAS_ORJSON = False
+
 import requests
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import ORJSONResponse
@@ -109,7 +119,6 @@ class GlobalMetadataState:
 
         Returns:
             Dictionary mapping key -> allocated page index
-
         """
         with self.global_lock:
             if rank not in self.rank_metadata:
@@ -158,7 +167,6 @@ class GlobalMetadataState:
             rank: Rank ID that confirmed the writes
             key_confirmations: List of (key, page_index) tuples
             pages_to_release: List of page indices to release back to free pool
-
         """
         with self.global_lock:
             # Confirm successful writes
@@ -189,7 +197,6 @@ class GlobalMetadataState:
 
         Returns:
             List of boolean values indicating key existence and completion
-
         """
         with self.global_lock:
             results = []
@@ -211,7 +218,6 @@ class GlobalMetadataState:
 
         Returns:
             List of page indices in the same order as input keys (None if key not found)
-
         """
         with self.global_lock:
             if rank not in self.rank_metadata:
@@ -238,13 +244,23 @@ class Hf3fsMetadataServer:
 
     def __init__(self, persistence_path: str | None = None, save_interval: int = 60):
         self.state = GlobalMetadataState()
-        self.app = FastAPI(default_response_class=ORJSONResponse)
+        if HAS_ORJSON:
+            self.app = FastAPI(default_response_class=ORJSONResponse)
+        else:
+            self.app = FastAPI()
         self._setup_routes()
 
     async def _read_json(self, request: Request) -> dict:
-        """Parse request JSON using orjson."""
+        """Parse request JSON using orjson if available."""
         body = await request.body()
         return orjson.loads(body)
+
+    def _json_response(self, content: dict):
+        """Return ORJSONResponse when available to bypass jsonable_encoder."""
+        if HAS_ORJSON:
+            return ORJSONResponse(content)
+        else:
+            return content
 
     def _setup_routes(self):
         """Setup FastAPI routes for new API design."""
@@ -262,13 +278,13 @@ class Hf3fsMetadataServer:
         num_pages = data.get("num_pages", 0)
 
         if role == "scheduler":
-            return ORJSONResponse(
+            return self._json_response(
                 {"message": "Scheduler role does not require initialization"}
             )
 
         if role == "worker" and num_pages > 0:
             self.state.initialize_rank(rank, num_pages)
-            return ORJSONResponse(
+            return self._json_response(
                 {"message": f"Rank {rank} initialized with {num_pages} pages"}
             )
         else:
@@ -294,7 +310,7 @@ class Hf3fsMetadataServer:
 
             # Convert results to response format
             response = {"rank": rank, "results": list(results.items())}
-            return ORJSONResponse(response)
+            return self._json_response(response)
         except Exception as e:
             raise HTTPException(
                 status_code=500, detail=f"Allocation failed: {str(e)}"
@@ -335,7 +351,7 @@ class Hf3fsMetadataServer:
 
         try:
             exists_results = self.state.batch_key_exists(keys)
-            return ORJSONResponse({"exists": exists_results})
+            return self._json_response({"exists": exists_results})
         except Exception as e:
             raise HTTPException(
                 status_code=500, detail=f"Key existence check failed: {str(e)}"
@@ -356,7 +372,7 @@ class Hf3fsMetadataServer:
         try:
             # Get key locations
             locations = self.state.get_key_locations(rank, keys)
-            return ORJSONResponse({"locations": locations})
+            return self._json_response({"locations": locations})
         except Exception as e:
             raise HTTPException(
                 status_code=500, detail=f"Failed to get key locations: {str(e)}"
@@ -433,13 +449,21 @@ class Hf3fsGlobalMetadataClient(Hf3fsMetadataInterface):
         try:
             url = f"{self.base_url}/{endpoint}"
             headers = {"Content-Type": "application/json"}
-            payload = orjson.dumps(json_data)
+            if HAS_ORJSON:
+                payload = orjson.dumps(json_data)
+            else:
+                import json
+
+                payload = json.dumps(json_data).encode("utf-8")
             response = self._session.post(url, data=payload, headers=headers)
             response.raise_for_status()
 
             if response.status_code == 204 or not response.content:
                 return {}
-            return orjson.loads(response.content)
+            if HAS_ORJSON:
+                return orjson.loads(response.content)
+            else:
+                return response.json()
         except requests.exceptions.RequestException as e:
             logger.error("Failed to POST to %s after retries: %s", endpoint, e)
             raise RuntimeError(f"Failed to connect to metadata server: {e}") from e

@@ -4,11 +4,12 @@
 
 import pickle
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pybase64 as base64
 import torch
 from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
+from typing_extensions import Self
 
 from vllm import envs
 from vllm.config.weight_transfer import WeightTransferConfig
@@ -120,7 +121,8 @@ class IPCWeightTransferUpdateInfo(WeightTransferUpdateInfo):
 class IPCWeightTransferEngine(
     WeightTransferEngine[IPCWeightTransferInitInfo, IPCWeightTransferUpdateInfo]
 ):
-    """Weight transfer engine using CUDA IPC between trainer and workers.
+    """
+    Weight transfer engine using CUDA IPC for communication between trainer and workers.
 
     This implementation uses CUDA IPC to transfer weights from the trainer (rank 0)
     to all inference workers in a process group. IPC handles are used to share
@@ -147,13 +149,13 @@ class IPCWeightTransferEngine(
         self._packed_importer = PackedBufferImporter()
 
     def init_transfer_engine(self, init_info: IPCWeightTransferInitInfo) -> None:
-        """Initialize the weight transfer mechanism. No data-plane rendezvous is
+        """
+        Initialize the weight transfer mechanism. No data-plane rendezvous is
         needed for IPC; this just records the trainer-supplied wire params so the
         worker decodes exactly as the trainer encoded.
 
         Args:
             init_info: IPC initialization info (carries `packed`).
-
         """
         self.packed = init_info.packed
 
@@ -180,7 +182,8 @@ class IPCWeightTransferEngine(
         self._packed_importer.close()
 
     def receive_weights(self, update_info: IPCWeightTransferUpdateInfo) -> None:
-        """Receive weights from the trainer via CUDA IPC handles and load them.
+        """
+        Receive weights from the trainer via CUDA IPC handles and load them.
 
         Whether the transfer is packed is read from `self.packed`, set at the
         init handshake from the trainer's init info, so it is guaranteed to
@@ -190,7 +193,6 @@ class IPCWeightTransferEngine(
             update_info: IPC update info containing parameter names, dtypes, shapes,
                         and IPC handles. Each IPC handle is a mapping between physical
                         GPU UUID and the rebuild_cuda_tensor args tuple.
-
         """
         # Use the worker's assigned device rather than the ambient current
         # device: the receive path is no longer wrapped in
@@ -252,12 +254,11 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
     """Trainer-side CUDA IPC weight transfer engine.
 
     Called on every trainer rank. For multi-rank (e.g. FSDP) trainers all ranks
-    drive the source's `iter_full()` (materializing each tensor) and contribute
-    to the IPC-handle all-gather, so every rank must own every parameter; only
-    the sender (rank 0) ships the merged handles to the inference side. IPC
-    transfer is straight-line (no concurrent broadcast like NCCL):
-    `update_weights` *is* the transfer, and it rides the client, so it no-ops
-    on non-senders.
+    iterate the source (materializing each tensor) and contribute to the
+    IPC-handle all-gather; only the sender (rank 0) ships the merged handles to
+    the inference side. IPC transfer is straight-line (no concurrent broadcast
+    like NCCL): `update_weights` *is* the transfer, and it rides the client, so
+    it no-ops on non-senders.
 
     `packed` / `packed_buffer_size_bytes` come from `IPCTrainerInitInfo`; the
     sender propagates `packed` to the worker at `trainer_init`.
@@ -290,18 +291,6 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
     ) -> Self:
         if source is None:
             raise ValueError("IPC trainer weight transfer requires a WeightSource.")
-        if not source.implements_iter_full():
-            raise TypeError(
-                f"IPC sends full tensors, but {type(source).__name__} does not "
-                "implement iter_full()."
-            )
-        # Each rank exports its own copies for its colocated worker, merged by
-        # position, so every rank must hold every parameter.
-        if len(source.owned_names(init_info.rank)) != len(source.metadata):
-            raise ValueError(
-                f"rank {init_info.rank} does not own every parameter, but IPC "
-                "needs every trainer rank to own every parameter."
-            )
         engine = cls(
             client=client,
             source=source,
@@ -362,7 +351,7 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
         gathered: list[list[dict[str, tuple]] | None] = [None] * world_size
         torch.distributed.all_gather_object(gathered, handles)
         torch.distributed.barrier()
-        torch.accelerator.synchronize()
+        torch.cuda.synchronize()
 
         if self.is_sender:
             merged: list[dict[str, tuple]] = []
@@ -400,7 +389,7 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
         ipc_handles: list[dict[str, tuple]] = []
         weight_refs: list[torch.Tensor] = []
 
-        for name, tensor in source.iter_full():
+        for name, tensor in source:
             # FSDP shards were gathered by the source; ensure contiguity here.
             names.append(name)
             dtype_names.append(str(tensor.dtype).split(".")[-1])
@@ -423,7 +412,7 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
     def _send_packed(self, source: WeightSource) -> None:
         """Send weights in bounded-memory chunks (packed mode)."""
         for chunk in packed_ipc_producer(
-            iterator=source.iter_full(),
+            iterator=iter(source),
             gpu_uuid=self.gpu_uuid,
             post_iter_func=lambda item: item[1],
             buffer_size_bytes=self.packed_buffer_size_bytes,

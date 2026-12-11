@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""P2PConnector proxy server for OffloadingConnector + TieringOffloadingSpec.
+"""
+P2PConnector proxy server for OffloadingConnector + TieringOffloadingSpec.
 
 Unlike NixlConnector (which returns remote_host/remote_port in the prefill
 response), OffloadingConnector does not embed connector coordinates in its
@@ -371,7 +372,7 @@ async def _handle_completions_decoder_first(api: str, request: Request):
                 if kind == "done":
                     break
                 if kind == "error":
-                    raise value
+                    raise value  # type: ignore[misc]
                 yield value
 
         return StreamingResponse(generate(), media_type="application/json")

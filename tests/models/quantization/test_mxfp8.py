@@ -42,7 +42,6 @@ NUM_LOG_PROBS = 8
 @pytest.mark.parametrize("model", [DENSE_MODEL, MOE_MODEL], ids=["dense", "moe"])
 def test_mxfp8_logprobs(
     vllm_runner,
-    quant_baseline_logprobs,
     example_prompts,
     model: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -57,13 +56,14 @@ def test_mxfp8_logprobs(
     with monkeypatch.context() as m:
         m.setenv("TOKENIZERS_PARALLELISM", "true")
 
-        baseline_outputs = quant_baseline_logprobs(
+        with vllm_runner(
             model,
-            example_prompts,
             max_model_len=MAX_MODEL_LEN,
-            max_tokens=MAX_TOKENS,
-            num_logprobs=NUM_LOG_PROBS,
-        )
+            enforce_eager=True,
+        ) as vllm_model:
+            baseline_outputs = vllm_model.generate_greedy_logprobs(
+                example_prompts, MAX_TOKENS, NUM_LOG_PROBS
+            )
 
         with vllm_runner(
             model,
@@ -92,7 +92,7 @@ def test_mxfp8_logprobs(
     reason="AITER MXFP8 MoE backend is ROCm-only.",
 )
 @pytest.mark.quant_model
-def test_mxfp8_aiter_accepts_silu_activation(
+def test_mxfp8_aiter_requires_swigluoai_activation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -111,6 +111,11 @@ def test_mxfp8_aiter_accepts_silu_activation(
         "_supports_current_device",
         staticmethod(lambda: True),
     )
+    monkeypatch.setattr(
+        aiter_mxfp8_moe,
+        "is_aiter_mxfp8_moe_available",
+        lambda: True,
+    )
 
     config = FusedMoEConfig(
         num_experts=8,
@@ -127,12 +132,8 @@ def test_mxfp8_aiter_accepts_silu_activation(
         moe_backend="aiter",
     )
 
-    from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
-
-    backend, experts_cls = select_mxfp8_moe_backend(config)
-
-    assert backend == Fp8MoeBackend.AITER_MXFP8
-    assert experts_cls is aiter_mxfp8_moe.AiterMxfp8Experts
+    with pytest.raises(ValueError, match="requires activation=swigluoai_uninterleave"):
+        select_mxfp8_moe_backend(config)
 
 
 @pytest.mark.skipif(
@@ -162,6 +163,11 @@ def test_mxfp8_aiter_requires_swigluoai_params(
         aiter_mxfp8_moe.AiterMxfp8Experts,
         "_supports_current_device",
         staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        aiter_mxfp8_moe,
+        "is_aiter_mxfp8_moe_available",
+        lambda: True,
     )
 
     config = FusedMoEConfig(
@@ -211,6 +217,11 @@ def test_mxfp8_aiter_accepts_swigluoai_params(
         aiter_mxfp8_moe.AiterMxfp8Experts,
         "_supports_current_device",
         staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        aiter_mxfp8_moe,
+        "is_aiter_mxfp8_moe_available",
+        lambda: True,
     )
 
     config = FusedMoEConfig(

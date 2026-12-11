@@ -7,9 +7,6 @@
 #if defined(__riscv_v)
   #include "cpu/micro_gemm/cpu_micro_gemm_rvv.hpp"
 #endif
-#if defined(__powerpc__)
-  #include "cpu/micro_gemm/cpu_micro_gemm_vsx.hpp"
-#endif
 #include "cpu/micro_gemm/cpu_micro_gemm_vec.hpp"
 
 #define VLLM_DISPATCH_CASE_16B_TYPES(...)                 \
@@ -40,7 +37,7 @@ namespace {
 using cpu_utils::ISA;
 using cpu_utils::VecTypeTrait;
 
-template <typename scalar_t, ISA isa, bool has_zp>
+template <typename scalar_t, ISA isa, bool has_zp, bool use_desc_act>
 class Dequantizer4b {
  public:
   constexpr static int32_t pack_num = 32 / 4;
@@ -50,9 +47,9 @@ class Dequantizer4b {
   static void dequant(int32_t* __restrict__ q_weight,
                       scalar_t* __restrict__ weight,
                       scalar_t* __restrict__ scales,
-                      int32_t* __restrict__ zeros, const int64_t scales_stride,
-                      const int64_t zeros_stride, const int32_t k_size,
-                      const int32_t group_size) {
+                      int32_t* __restrict__ zeros, int32_t* __restrict__ g_idx,
+                      const int64_t scales_stride, const int64_t zeros_stride,
+                      const int32_t k_size, const int32_t group_size) {
     vec_op::FP32Vec16 lut;
     if constexpr (has_zp) {
       // AWQ
@@ -84,15 +81,30 @@ class Dequantizer4b {
       vec_op::FP32Vec16 wb_0(qwb_0, lut);
       vec_op::FP32Vec16 wb_1(qwb_1, lut);
 
-      if (group_counter == 0) {
-        scale_0 = vec_op::FP32Vec16(scalar_vec_t(curr_scale));
-        scale_1 = vec_op::FP32Vec16(scale_0);
-        curr_scale += scales_stride;
+      if constexpr (!use_desc_act) {
+        if (group_counter == 0) {
+          scale_0 = vec_op::FP32Vec16(scalar_vec_t(curr_scale));
+          scale_1 = vec_op::FP32Vec16(scale_0);
+          curr_scale += scales_stride;
 
+          if constexpr (has_zp) {
+            zero_0 = vec_op::FP32Vec16(*curr_zeros, lut);
+            zero_1 = vec_op::FP32Vec16(zero_0);
+            curr_zeros += zeros_stride / 2;
+          }
+        }
+      } else {
+        int32_t g_idx_0 = g_idx[k_idx];
+        int32_t g_idx_1 = g_idx[k_idx + 1];
+        scale_0 = vec_op::FP32Vec16(
+            scalar_vec_t(curr_scale + g_idx_0 * scales_stride));
+        scale_1 = vec_op::FP32Vec16(
+            scalar_vec_t(curr_scale + g_idx_1 * scales_stride));
         if constexpr (has_zp) {
-          zero_0 = vec_op::FP32Vec16(*curr_zeros, lut);
-          zero_1 = vec_op::FP32Vec16(zero_0);
-          curr_zeros += zeros_stride / 2;
+          zero_0 = vec_op::FP32Vec16(*(curr_zeros + g_idx_0 * zeros_stride / 2),
+                                     lut);
+          zero_1 = vec_op::FP32Vec16(*(curr_zeros + g_idx_1 * zeros_stride / 2),
+                                     lut);
         }
       }
 
@@ -107,8 +119,8 @@ class Dequantizer4b {
       scalar_vec_t output_vec_0(wb_0);
       scalar_vec_t output_vec_1(wb_1);
 
-      // AMX and VSX need to interleave K elements to pack as 32 bits
-      if constexpr (isa == ISA::AMX || isa == ISA::VSX) {
+      // AMX needs to interleave K elements to pack as 32 bits
+      if constexpr (isa == ISA::AMX) {
         vec_op::interleave_save(output_vec_0, output_vec_1, curr_weight);
       } else {
         output_vec_0.save(curr_weight);
@@ -118,9 +130,11 @@ class Dequantizer4b {
       // update
       curr_q_weight += 2;
       curr_weight += 32;
-      group_counter += 2;
-      if (group_counter == group_size) {
-        group_counter = 0;
+      if constexpr (!use_desc_act) {
+        group_counter += 2;
+        if (group_counter == group_size) {
+          group_counter = 0;
+        }
       }
     }
   }
@@ -131,10 +145,11 @@ template <typename scalar_t, typename dequantizer_t, typename gemm_t>
 void cpu_gemm_wna16_impl(
     scalar_t* __restrict__ input, int32_t* __restrict__ q_weight,
     scalar_t* __restrict__ output, scalar_t* __restrict__ scales,
-    int32_t* __restrict__ zeros, scalar_t* __restrict__ bias,
-    const int32_t m_size, const int32_t n_size, const int32_t k_size,
-    const int64_t input_stride, const int64_t output_stride,
-    const int64_t scales_group_stride, const int64_t zeros_group_stride,
+    int32_t* __restrict__ zeros, int32_t* __restrict__ g_idx,
+    scalar_t* __restrict__ bias, const int32_t m_size, const int32_t n_size,
+    const int32_t k_size, const int64_t input_stride,
+    const int64_t output_stride, const int64_t scales_group_stride,
+    const int64_t zeros_group_stride, const int32_t group_num,
     const int32_t group_size, const int64_t pack_factor) {
   constexpr int32_t gemm_n_tile_size = gemm_t::NSize;
   constexpr int32_t gemm_m_tile_size = gemm_t::MaxMSize;
@@ -214,7 +229,7 @@ void cpu_gemm_wna16_impl(
         int32_t* __restrict__ curr_zeros = zeros + n_start_idx / pack_factor;
         for (int32_t block_idx = 0; block_idx < n_block_num; ++block_idx) {
           dequantizer_t::dequant(curr_q_weight, curr_b_buffer, curr_scales,
-                                 curr_zeros, scales_group_stride,
+                                 curr_zeros, g_idx, scales_group_stride,
                                  zeros_group_stride, k_size, group_size);
 
           // if (block_idx == 0 && n_start_idx == 0) {
@@ -281,7 +296,8 @@ void cpu_gemm_wna16(
     const torch::Tensor& scales,  // [group_num, N]
     const std::optional<torch::Tensor>&
         zeros,  // [group_num, N / pack_factor], packed as int32
-    const std::optional<torch::Tensor>& bias,  // [N]
+    const std::optional<torch::Tensor>& g_idx,  // [K]
+    const std::optional<torch::Tensor>& bias,   // [N]
     const int64_t pack_factor, const std::string& isa_hint) {
   using cpu_utils::ISA;
   TORCH_CHECK_EQ(pack_factor, 8);  // only supports 4bits
@@ -298,6 +314,8 @@ void cpu_gemm_wna16(
   const int64_t output_m_stride = output.stride(0);
 
   bool has_zp = zeros.has_value();
+  bool use_desc_act = g_idx.has_value();
+  TORCH_CHECK(!(has_zp && use_desc_act));
 
   ISA isa = [&]() {
     if (isa_hint == "amx") {
@@ -306,8 +324,6 @@ void cpu_gemm_wna16(
       return ISA::VEC;
     } else if (isa_hint == "rvv") {
       return ISA::RVV;
-    } else if (isa_hint == "vsx") {
-      return ISA::VSX;
     } else {
       TORCH_CHECK(false, "unsupported isa hint: " + isa_hint);
     }
@@ -315,96 +331,109 @@ void cpu_gemm_wna16(
 
   int32_t* zeros_ptr = has_zp ? zeros->data_ptr<int32_t>() : nullptr;
   const int64_t zeros_group_stride = has_zp ? zeros->stride(0) : 0;
+  int32_t* g_idx_ptr = use_desc_act ? g_idx->data_ptr<int32_t>() : nullptr;
 
   VLLM_DISPATCH_16B_TYPES(input.scalar_type(), "cpu_gemm_wna16", [&]() {
     if (isa == ISA::AMX) {
       using gemm_t = cpu_micro_gemm::MicroGemm<ISA::AMX, scalar_t>;
       if (has_zp) {
-        using dequantizer_t = Dequantizer4b<scalar_t, ISA::AMX, true>;
+        using dequantizer_t = Dequantizer4b<scalar_t, ISA::AMX, true, false>;
         cpu_gemm_wna16_impl<scalar_t, dequantizer_t, gemm_t>(
             input.data_ptr<scalar_t>(), q_weight.data_ptr<int32_t>(),
             output.data_ptr<scalar_t>(), scales.data_ptr<scalar_t>(), zeros_ptr,
-            bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr, a_m_size,
-            b_n_size, a_k_size, a_m_stride, output_m_stride,
-            scales_group_stride, zeros_group_stride, group_size, pack_factor);
+            g_idx_ptr, bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr,
+            a_m_size, b_n_size, a_k_size, a_m_stride, output_m_stride,
+            scales_group_stride, zeros_group_stride, group_num, group_size,
+            pack_factor);
         return;
       }
-      {
-        using dequantizer_t = Dequantizer4b<scalar_t, ISA::AMX, false>;
+      if (use_desc_act) {
+        using dequantizer_t = Dequantizer4b<scalar_t, ISA::AMX, false, true>;
         cpu_gemm_wna16_impl<scalar_t, dequantizer_t, gemm_t>(
             input.data_ptr<scalar_t>(), q_weight.data_ptr<int32_t>(),
             output.data_ptr<scalar_t>(), scales.data_ptr<scalar_t>(), zeros_ptr,
-            bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr, a_m_size,
-            b_n_size, a_k_size, a_m_stride, output_m_stride,
-            scales_group_stride, zeros_group_stride, group_size, pack_factor);
+            g_idx_ptr, bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr,
+            a_m_size, b_n_size, a_k_size, a_m_stride, output_m_stride,
+            scales_group_stride, zeros_group_stride, group_num, group_size,
+            pack_factor);
+        return;
+      } else {
+        using dequantizer_t = Dequantizer4b<scalar_t, ISA::AMX, false, false>;
+        cpu_gemm_wna16_impl<scalar_t, dequantizer_t, gemm_t>(
+            input.data_ptr<scalar_t>(), q_weight.data_ptr<int32_t>(),
+            output.data_ptr<scalar_t>(), scales.data_ptr<scalar_t>(), zeros_ptr,
+            g_idx_ptr, bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr,
+            a_m_size, b_n_size, a_k_size, a_m_stride, output_m_stride,
+            scales_group_stride, zeros_group_stride, group_num, group_size,
+            pack_factor);
         return;
       }
     } else if (isa == ISA::VEC) {
       using gemm_t = cpu_micro_gemm::MicroGemm<ISA::VEC, scalar_t>;
       if (has_zp) {
-        using dequantizer_t = Dequantizer4b<scalar_t, ISA::VEC, true>;
+        using dequantizer_t = Dequantizer4b<scalar_t, ISA::VEC, true, false>;
         cpu_gemm_wna16_impl<scalar_t, dequantizer_t, gemm_t>(
             input.data_ptr<scalar_t>(), q_weight.data_ptr<int32_t>(),
             output.data_ptr<scalar_t>(), scales.data_ptr<scalar_t>(), zeros_ptr,
-            bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr, a_m_size,
-            b_n_size, a_k_size, a_m_stride, output_m_stride,
-            scales_group_stride, zeros_group_stride, group_size, pack_factor);
+            g_idx_ptr, bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr,
+            a_m_size, b_n_size, a_k_size, a_m_stride, output_m_stride,
+            scales_group_stride, zeros_group_stride, group_num, group_size,
+            pack_factor);
         return;
       }
-      {
-        using dequantizer_t = Dequantizer4b<scalar_t, ISA::VEC, false>;
+      if (use_desc_act) {
+        using dequantizer_t = Dequantizer4b<scalar_t, ISA::VEC, false, true>;
         cpu_gemm_wna16_impl<scalar_t, dequantizer_t, gemm_t>(
             input.data_ptr<scalar_t>(), q_weight.data_ptr<int32_t>(),
             output.data_ptr<scalar_t>(), scales.data_ptr<scalar_t>(), zeros_ptr,
-            bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr, a_m_size,
-            b_n_size, a_k_size, a_m_stride, output_m_stride,
-            scales_group_stride, zeros_group_stride, group_size, pack_factor);
+            g_idx_ptr, bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr,
+            a_m_size, b_n_size, a_k_size, a_m_stride, output_m_stride,
+            scales_group_stride, zeros_group_stride, group_num, group_size,
+            pack_factor);
+        return;
+      } else {
+        using dequantizer_t = Dequantizer4b<scalar_t, ISA::VEC, false, false>;
+        cpu_gemm_wna16_impl<scalar_t, dequantizer_t, gemm_t>(
+            input.data_ptr<scalar_t>(), q_weight.data_ptr<int32_t>(),
+            output.data_ptr<scalar_t>(), scales.data_ptr<scalar_t>(), zeros_ptr,
+            g_idx_ptr, bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr,
+            a_m_size, b_n_size, a_k_size, a_m_stride, output_m_stride,
+            scales_group_stride, zeros_group_stride, group_num, group_size,
+            pack_factor);
         return;
       }
     } else if (isa == ISA::RVV) {
       using gemm_t = cpu_micro_gemm::MicroGemm<ISA::RVV, scalar_t>;
       if (has_zp) {
-        using dequantizer_t = Dequantizer4b<scalar_t, ISA::RVV, true>;
+        using dequantizer_t = Dequantizer4b<scalar_t, ISA::RVV, true, false>;
         cpu_gemm_wna16_impl<scalar_t, dequantizer_t, gemm_t>(
             input.data_ptr<scalar_t>(), q_weight.data_ptr<int32_t>(),
             output.data_ptr<scalar_t>(), scales.data_ptr<scalar_t>(), zeros_ptr,
-            bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr, a_m_size,
-            b_n_size, a_k_size, a_m_stride, output_m_stride,
-            scales_group_stride, zeros_group_stride, group_size, pack_factor);
+            g_idx_ptr, bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr,
+            a_m_size, b_n_size, a_k_size, a_m_stride, output_m_stride,
+            scales_group_stride, zeros_group_stride, group_num, group_size,
+            pack_factor);
         return;
       }
-      {
-        using dequantizer_t = Dequantizer4b<scalar_t, ISA::RVV, false>;
+      if (use_desc_act) {
+        using dequantizer_t = Dequantizer4b<scalar_t, ISA::RVV, false, true>;
         cpu_gemm_wna16_impl<scalar_t, dequantizer_t, gemm_t>(
             input.data_ptr<scalar_t>(), q_weight.data_ptr<int32_t>(),
             output.data_ptr<scalar_t>(), scales.data_ptr<scalar_t>(), zeros_ptr,
-            bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr, a_m_size,
-            b_n_size, a_k_size, a_m_stride, output_m_stride,
-            scales_group_stride, zeros_group_stride, group_size, pack_factor);
+            g_idx_ptr, bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr,
+            a_m_size, b_n_size, a_k_size, a_m_stride, output_m_stride,
+            scales_group_stride, zeros_group_stride, group_num, group_size,
+            pack_factor);
         return;
-      }
-    } else if (isa == ISA::VSX) {
-      TORCH_CHECK(input.scalar_type() == at::ScalarType::BFloat16,
-                  "VSX WNA16 GEMM only supports BFloat16");
-      using gemm_t = cpu_micro_gemm::MicroGemm<ISA::VSX, scalar_t>;
-      if (has_zp) {
-        using dequantizer_t = Dequantizer4b<scalar_t, ISA::VSX, true>;
+      } else {
+        using dequantizer_t = Dequantizer4b<scalar_t, ISA::RVV, false, false>;
         cpu_gemm_wna16_impl<scalar_t, dequantizer_t, gemm_t>(
             input.data_ptr<scalar_t>(), q_weight.data_ptr<int32_t>(),
             output.data_ptr<scalar_t>(), scales.data_ptr<scalar_t>(), zeros_ptr,
-            bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr, a_m_size,
-            b_n_size, a_k_size, a_m_stride, output_m_stride,
-            scales_group_stride, zeros_group_stride, group_size, pack_factor);
-        return;
-      }
-      {
-        using dequantizer_t = Dequantizer4b<scalar_t, ISA::VSX, false>;
-        cpu_gemm_wna16_impl<scalar_t, dequantizer_t, gemm_t>(
-            input.data_ptr<scalar_t>(), q_weight.data_ptr<int32_t>(),
-            output.data_ptr<scalar_t>(), scales.data_ptr<scalar_t>(), zeros_ptr,
-            bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr, a_m_size,
-            b_n_size, a_k_size, a_m_stride, output_m_stride,
-            scales_group_stride, zeros_group_stride, group_size, pack_factor);
+            g_idx_ptr, bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr,
+            a_m_size, b_n_size, a_k_size, a_m_stride, output_m_stride,
+            scales_group_stride, zeros_group_stride, group_num, group_size,
+            pack_factor);
         return;
       }
     }

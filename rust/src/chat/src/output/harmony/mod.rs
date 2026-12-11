@@ -11,7 +11,7 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use futures::StreamExt as _;
 use openai_harmony::chat::{Content as HarmonyContent, Message as HarmonyMessage, Role};
 use openai_harmony::{HarmonyEncoding, StreamableParser};
-use vllm_text::output::{DecodedTextEvent, SampledDelta};
+use vllm_text::output::DecodedTextEvent;
 
 use crate::Result as ChatResult;
 use crate::error::{Error, Result};
@@ -33,7 +33,7 @@ use crate::request::ChatRequest;
 pub struct HarmonyChatOutputProcessor {
     encoding: &'static HarmonyEncoding,
     tool_calls_enabled: bool,
-    max_tool_calls: Option<usize>,
+    parallel_tool_calls: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -75,7 +75,7 @@ impl HarmonyChatOutputProcessor {
         Ok(Self {
             encoding: harmony_encoding()?,
             tool_calls_enabled: request.tool_parsing_enabled(),
-            max_tool_calls: request.max_tool_calls(),
+            parallel_tool_calls: request.parallel_tool_calls(),
         })
     }
 }
@@ -110,10 +110,11 @@ impl ChatOutputProcessor for HarmonyChatOutputProcessor {
     fn process(self: Box<Self>, decoded: DynDecodedTextEventStream) -> Result<DynChatEventStream> {
         let assistant =
             harmony_assistant_event_stream(decoded, self.encoding, self.tool_calls_enabled);
-        Ok(
-            crate::output::structured::structured_chat_event_stream(assistant, self.max_tool_calls)
-                .boxed(),
+        Ok(crate::output::structured::structured_chat_event_stream(
+            assistant,
+            self.parallel_tool_calls,
         )
+        .boxed())
     }
 }
 
@@ -258,9 +259,6 @@ impl HarmonyState {
                     events.push(AssistantEvent::TextDelta {
                         kind,
                         delta: "\n".to_string(),
-                        // TODO: measure reasoning tokens from native
-                        // analysis-channel token counts.
-                        token_count: None,
                     });
                 }
 
@@ -270,9 +268,6 @@ impl HarmonyState {
             events.push(AssistantEvent::TextDelta {
                 kind,
                 delta: group.text,
-                // TODO: measure reasoning tokens from native
-                // analysis-channel token counts.
-                token_count: None,
             });
             return;
         }
@@ -350,12 +345,9 @@ async fn harmony_assistant_event_stream(
                 .await;
             }
             DecodedTextEvent::TextDelta {
-                decoded: _, // harmony takes raw token IDs as input, so we ignore decoded text here
-                sampled:
-                    SampledDelta {
-                        token_ids,
-                        logprobs,
-                    },
+                delta: _, // harmony takes raw token IDs as input, so we ignore text deltas here
+                token_ids,
+                logprobs,
                 finished,
             } => {
                 for event in state.process_token_ids(&token_ids)? {
@@ -378,8 +370,7 @@ async fn harmony_assistant_event_stream(
 
                 if let Some(finished) = finished {
                     y.yield_ok(AssistantEvent::Done {
-                        usage: finished.usage.into(),
-                        timestamps: finished.timestamps,
+                        usage: finished.usage,
                         finish_reason: finished.finish_reason,
                         kv_transfer_params: finished.kv_transfer_params,
                         ec_transfer_params: finished.ec_transfer_params,

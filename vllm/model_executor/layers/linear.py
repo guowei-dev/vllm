@@ -24,14 +24,12 @@ from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
 )
-from vllm.model_executor.layers.quantization import resolve_quant_method
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
 from vllm.model_executor.layers.utils import (
     dispatch_unquantized_gemm,
-    maybe_pad_weight_avoid_cache_aliasing,
 )
 from vllm.model_executor.parameter import (
     BasevLLMParameter,
@@ -57,10 +55,13 @@ WEIGHT_LOADER_V2_SUPPORTED = [
     "AutoGPTQLinearMethod",
     "Fp8LinearMethod",
     "FBGEMMFp8LinearMethod",
+    "ModelOptFp8LinearMethod",
+    "ModelOptFp8PcPtLinearMethod",
+    "ModelOptFp8PbWoLinearMethod",
     "QuarkLinearMethod",
+    "ModelOptNvFp4LinearMethod",
+    "ModelOptNvFp4W4A16LinearMethod",
     "HummingLinearMethod",
-    # ModelOptLinearMethod self-registers via
-    # register_weight_loader_v2_supported_method (see modelopt.py).
 ]
 
 
@@ -147,7 +148,6 @@ class LinearMethodBase(QuantizeMethodBase):
             input_size: Size of the input dim of the weight across all ranks.
             output_size: Size of the output dim of the weight across all ranks.
             params_dtype: Datatype of the parameters.
-
         """
         raise NotImplementedError
 
@@ -165,8 +165,6 @@ class LinearMethodBase(QuantizeMethodBase):
 
 class UnquantizedLinearMethod(LinearMethodBase):
     """Linear method without quantization."""
-
-    supports_pre_processed_weights = True
 
     def __init__(self) -> None:
         config = get_current_vllm_config_or_none()
@@ -226,8 +224,6 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 and weight.stride(0) != 1
             ):
                 layer.weight.data = weight.t().contiguous().t()
-        elif current_platform.is_rocm():
-            layer.weight.data = maybe_pad_weight_avoid_cache_aliasing(layer.weight.data)
 
     def apply(
         self,
@@ -235,9 +231,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if envs.VLLM_BATCH_INVARIANT and (
-            current_platform.is_cuda_alike() or current_platform.is_xpu()
-        ):
+        if envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda_alike():
             return linear_batch_invariant(x, layer.weight, bias)
         return self._gemm_impl(layer, x, layer.weight, bias)
 
@@ -254,10 +248,7 @@ class LinearBase(PluggableLayer):
         prefix: Prefix for parameter names.
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, tensor parallelism will be disabled for this layer.
-
     """
-
-    requires_unquantized_input = False
 
     def __init__(
         self,
@@ -290,7 +281,7 @@ class LinearBase(PluggableLayer):
         self.quant_method: QuantizeMethodBase
         if quant_config is None:
             self.quant_method = UnquantizedLinearMethod()
-        elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
+        elif quant_method := quant_config.get_quant_method(self, prefix=prefix):
             self.quant_method = quant_method
         else:
             raise ValueError("All linear layers should support quant method.")
@@ -340,7 +331,6 @@ class ReplicatedLinear(LinearBase):
                         (e.g. model.layers.0.qkv_proj)
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: Take no effect for replicated linear layers.
-
     """
 
     # --8<-- [end:replicated_linear]
@@ -388,8 +378,7 @@ class ReplicatedLinear(LinearBase):
 
         if bias:
             self.bias = Parameter(
-                torch.empty(self.output_size, dtype=self.params_dtype),
-                requires_grad=False,
+                torch.empty(self.output_size, dtype=self.params_dtype)
             )
             set_weight_attrs(
                 self.bias,
@@ -460,7 +449,6 @@ class ColumnParallelLinear(LinearBase):
             shard per rank (see ``DCPGroupColumnParallelLinear``).
         tp_size: Override the tensor-parallel world size used for sharding.
             Defaults to the global TP world size.
-
     """
 
     # --8<-- [end:column_parallel_linear]
@@ -519,20 +507,6 @@ class ColumnParallelLinear(LinearBase):
         self._maybe_allow_fp8_block_shape_mismatch()
         self.gather_output = gather_output
 
-        from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
-
-        quant_method = self.quant_method
-        if (
-            isinstance(quant_method, OnlineLinearBase)
-            and quant_method.requantization_source is not None
-        ):
-            quant_method = quant_method.requantization_source
-        weight_loader = (
-            self.weight_loader_v2
-            if quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
-            else self.weight_loader
-        )
-
         self.quant_method.create_weights(
             layer=self,
             input_size_per_partition=self.input_size_per_partition,
@@ -540,13 +514,16 @@ class ColumnParallelLinear(LinearBase):
             input_size=self.input_size,
             output_size=self.output_size,
             params_dtype=self.params_dtype,
-            weight_loader=weight_loader,
+            weight_loader=(
+                self.weight_loader_v2
+                if self.quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
+                else self.weight_loader
+            ),
         )
 
         if bias:
             self.bias = Parameter(
-                torch.empty(self.output_size_per_partition, dtype=params_dtype),
-                requires_grad=False,
+                torch.empty(self.output_size_per_partition, dtype=params_dtype)
             )
             set_weight_attrs(
                 self.bias,
@@ -707,7 +684,6 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, all weights matrix won't be sharded, this layer
                     will be treated as a "Replicated" MergedLinear.
-
     """
 
     def __init__(
@@ -885,7 +861,8 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         loaded_weight: torch.Tensor,
         output_sizes: list[int] | None = None,
     ):
-        """Handle special case for models where MLP layers are already
+        """
+        Handle special case for models where MLP layers are already
         fused on disk. In this case, we have no shard id. This function
         determines the shard id by splitting these layers and then calls
         the weight loader using the shard id.
@@ -893,6 +870,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         An example of a model with these fused layers:
         https://huggingface.co/microsoft/Phi-3-mini-4k-instruct
         """
+
         current_shard_offset = 0
         shard_offsets: list[tuple[int, int, int]] = []
         output_sizes = output_sizes or self.output_sizes
@@ -1034,7 +1012,6 @@ class QKVParallelLinear(ColumnParallelLinear):
                         (e.g. model.layers.0.qkv_proj)
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
-
     """
 
     def __init__(
@@ -1119,7 +1096,8 @@ class QKVParallelLinear(ColumnParallelLinear):
     def _load_fused_module_from_checkpoint(
         self, param: BasevLLMParameter, loaded_weight: torch.Tensor
     ):
-        """Handle special case for models where QKV layers are already
+        """
+        Handle special case for models where QKV layers are already
         fused on disk. In this case, we have no shard id. This function
         determines the shard id by splitting these layers and then calls
         the weight loader using the shard id.
@@ -1381,11 +1359,6 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
     *replication* path when ``tp_size > total_num_kv_heads`` (this is what makes
     a TP size greater than the KV-head count work). ``index_k`` is a single
     shared head, replicated to every rank.
-
-    ``replicate_index_q`` moves ``index_q`` onto that replicated path too, so
-    every rank projects all the index heads rather than its own. That is what
-    indexer context parallelism needs: it inverts the split, scoring every head
-    against a shard of the blocks instead of one head against all of them.
     """
 
     def __init__(
@@ -1399,7 +1372,6 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
         bias: bool = False,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        replicate_index_q: bool = False,
     ) -> None:
         # index_q rides the KV-head sharding/replication path, so its head count
         # must match the KV heads.
@@ -1414,7 +1386,6 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
         self.total_num_kv_heads = total_num_kv_heads
         self.total_num_index_heads = total_num_index_heads
         self.index_head_size = index_head_size
-        self.replicate_index_q = replicate_index_q
 
         tp_size = get_tensor_model_parallel_world_size()
         self.num_heads = divide(self.total_num_heads, tp_size)
@@ -1424,11 +1395,8 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
         else:
             self.num_kv_heads = divide(self.total_num_kv_heads, tp_size)
             self.num_kv_head_replicas = 1
-        # index_q shards identically to the KV heads, unless CP has asked for
-        # every head on every rank.
-        self.num_index_heads = (
-            self.total_num_index_heads if replicate_index_q else self.num_kv_heads
-        )
+        # index_q shards identically to the KV heads.
+        self.num_index_heads = self.num_kv_heads
 
         # Global per-group sizes (replicated groups counted x tp_size, matching
         # the QKVParallelLinear convention). index_k is a single replicated head.
@@ -1505,14 +1473,12 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
                 weight_block_size, shard_size, shard_offset
             )
 
-        # A replicated group takes num_heads == tp_size, which makes
-        # load_qkv_weight pick shard_id_int == 0 on every rank and so copy the
-        # whole group everywhere. index_k always is; index_q is too under CP.
-        # The rest ride the KV-head replication factor.
-        replicated = loaded_shard_id == "index_k" or (
-            loaded_shard_id == "index_q" and self.replicate_index_q
+        # index_k is fully replicated: num_heads == tp_size makes
+        # load_qkv_weight pick shard_id_int == 0 on every rank. q/k/v/index_q ride
+        # the KV-head replication factor.
+        num_heads = (
+            self.tp_size if loaded_shard_id == "index_k" else self.num_kv_head_replicas
         )
-        num_heads = self.tp_size if replicated else self.num_kv_head_replicas
         param.load_qkv_weight(
             loaded_weight=loaded_weight,
             num_heads=num_heads,
@@ -1546,9 +1512,7 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
         param_data = param.data.narrow(output_dim, shard_offset, shard_size)
         if loaded_shard_id == "q":
             shard_rank = self.tp_rank
-        elif loaded_shard_id == "index_k" or (
-            loaded_shard_id == "index_q" and self.replicate_index_q
-        ):
+        elif loaded_shard_id == "index_k":
             shard_rank = 0  # replicated to every rank
         else:
             shard_rank = self.tp_rank // self.num_kv_head_replicas
@@ -1662,7 +1626,6 @@ class RowParallelLinear(LinearBase):
               | .   |
               | A_p |
                -   -
-
     Arguments:
         input_size: first dimension of matrix A.
         output_size: second dimension of matrix A.
@@ -1682,7 +1645,6 @@ class RowParallelLinear(LinearBase):
                         (e.g. model.layers.0.down_proj)
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
-
     """
 
     # --8<-- [end:row_parallel_linear]
@@ -1724,20 +1686,6 @@ class RowParallelLinear(LinearBase):
         self.input_is_parallel = input_is_parallel
         self.reduce_results = reduce_results
 
-        from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
-
-        quant_method = self.quant_method
-        if (
-            isinstance(quant_method, OnlineLinearBase)
-            and quant_method.requantization_source is not None
-        ):
-            quant_method = quant_method.requantization_source
-        weight_loader = (
-            self.weight_loader_v2
-            if quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
-            else self.weight_loader
-        )
-
         self.quant_method.create_weights(
             layer=self,
             input_size_per_partition=self.input_size_per_partition,
@@ -1745,7 +1693,11 @@ class RowParallelLinear(LinearBase):
             input_size=self.input_size,
             output_size=self.output_size,
             params_dtype=self.params_dtype,
-            weight_loader=weight_loader,
+            weight_loader=(
+                self.weight_loader_v2
+                if self.quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
+                else self.weight_loader
+            ),
         )
         if not reduce_results and (bias and not skip_bias_add):
             raise ValueError(
@@ -1754,10 +1706,7 @@ class RowParallelLinear(LinearBase):
             )
 
         if bias:
-            self.bias = Parameter(
-                torch.empty(self.output_size, dtype=params_dtype),
-                requires_grad=False,
-            )
+            self.bias = Parameter(torch.empty(self.output_size, dtype=params_dtype))
             set_weight_attrs(
                 self.bias,
                 {

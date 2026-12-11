@@ -9,9 +9,7 @@ use thiserror::Error;
 use thiserror_ext::Macro;
 use tokio::sync::{Mutex, RwLock};
 use vllm_engine_core_client::EngineCoreClient;
-use vllm_engine_core_client::protocol::lora::LoraRequest;
-
-use crate::config::LoraModulePath;
+use vllm_engine_core_client::protocol::lora::{LoraRequest, LoraRequestError};
 
 const RUNTIME_LORA_ALLOWED_PATH_PREFIXES_ENV: &str = "VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES";
 
@@ -83,34 +81,6 @@ fn validate_lora_path_access(
     Ok(Some(canonical_path.to_string_lossy().into_owned()))
 }
 
-/// A LoRA adapter registered under a public model name.
-///
-/// Holds what identifies the loaded adapter, not the request that loaded it:
-/// per-load options such as `load_inplace` stay on that load, so the engine
-/// requests built from the registry never carry them.
-#[derive(Debug, Clone)]
-pub(crate) struct LoadedLora {
-    pub lora_name: String,
-    pub lora_int_id: u64,
-    pub lora_path: String,
-    pub base_model_name: Option<String>,
-    pub is_3d_lora_weight: bool,
-}
-
-impl LoadedLora {
-    /// The engine request that selects this adapter.
-    fn to_request(&self) -> LoraRequest {
-        LoraRequest {
-            lora_name: self.lora_name.clone(),
-            lora_int_id: self.lora_int_id,
-            lora_path: self.lora_path.clone(),
-            base_model_name: self.base_model_name.clone(),
-            load_inplace: false,
-            is_3d_lora_weight: self.is_3d_lora_weight,
-        }
-    }
-}
-
 /// Snapshot of the currently served model names plus the requested LoRA, if
 /// the model name resolves to a dynamic adapter.
 #[derive(Debug, Clone)]
@@ -122,7 +92,7 @@ pub(crate) struct LoraModelResolution {
 /// Runtime registry for dynamically loaded LoRA adapters.
 pub(crate) struct LoraManager {
     /// Dynamically loaded LoRA adapters keyed by public model name, in load order.
-    adapters: RwLock<IndexMap<String, LoadedLora>>,
+    requests: RwLock<IndexMap<String, LoraRequest>>,
     /// Monotonic adapter id allocator. LoRA ids are one-indexed.
     id_counter: AtomicU64,
     /// Serialize dynamic LoRA registry updates around engine utility calls.
@@ -133,12 +103,12 @@ pub(crate) struct LoraManager {
 #[error("engine was not started with LoRA enabled")]
 pub(crate) struct LoraDisabledError;
 
-#[derive(Debug, Error, Macro)]
+#[derive(Debug, Error)]
 pub(crate) enum LoadLoraError {
     #[error(transparent)]
     Disabled(#[from] LoraDisabledError),
-    #[error("{message}")]
-    InvalidAdapter { message: String },
+    #[error(transparent)]
+    InvalidRequest(#[from] LoraRequestError),
     #[error(transparent)]
     PathAccess(#[from] LoraPathAccessError),
     #[error("LoRA adapter `{lora_name}` is already loaded")]
@@ -182,15 +152,15 @@ pub(crate) enum UnloadLoraError {
 impl LoraManager {
     pub fn new() -> Self {
         Self {
-            adapters: RwLock::new(IndexMap::new()),
+            requests: RwLock::new(IndexMap::new()),
             id_counter: AtomicU64::new(0),
             update_lock: Mutex::new(()),
         }
     }
 
     /// Snapshot loaded LoRA adapters in load order.
-    pub async fn served_loras(&self) -> Vec<LoadedLora> {
-        self.adapters.read().await.values().cloned().collect()
+    pub async fn served_lora_requests(&self) -> Vec<LoraRequest> {
+        self.requests.read().await.values().cloned().collect()
     }
 
     /// Resolve the requested model against one consistent LoRA registry
@@ -200,11 +170,10 @@ impl LoraManager {
         base_model_names: &[String],
         model_name: Option<&str>,
     ) -> LoraModelResolution {
-        let adapters = self.adapters.read().await;
+        let requests = self.requests.read().await;
         let mut model_names = base_model_names.to_vec();
-        model_names.extend(adapters.keys().cloned());
-        let lora_request =
-            model_name.and_then(|name| adapters.get(name)).map(LoadedLora::to_request);
+        model_names.extend(requests.keys().cloned());
+        let lora_request = model_name.and_then(|name| requests.get(name).cloned());
 
         LoraModelResolution {
             model_names,
@@ -217,74 +186,36 @@ impl LoraManager {
         &self,
         engine_core_client: &EngineCoreClient,
         base_model_names: &[String],
-        mut module: LoraModulePath,
+        lora_name: String,
+        lora_path: String,
         load_inplace: bool,
-    ) -> Result<LoadedLora, LoadLoraError> {
+        is_3d_lora_weight: bool,
+    ) -> Result<LoraRequest, LoadLoraError> {
         let allowed_prefixes = runtime_lora_allowed_path_prefixes();
-        if let Some(canonical_path) =
-            validate_lora_path_access(&module.path, allowed_prefixes.as_deref())?
-        {
-            module.path = canonical_path;
-        }
-        self.register(engine_core_client, base_model_names, module, load_inplace).await
-    }
-
-    /// Load an operator-configured adapter (`--lora-modules`). Unlike the
-    /// runtime endpoint, the path is trusted as given: no allowed-prefix
-    /// check applies.
-    pub async fn load_static_lora(
-        &self,
-        engine_core_client: &EngineCoreClient,
-        base_model_names: &[String],
-        module: &LoraModulePath,
-    ) -> Result<LoadedLora, LoadLoraError> {
-        self.register(engine_core_client, base_model_names, module.clone(), false).await
-    }
-
-    async fn register(
-        &self,
-        engine_core_client: &EngineCoreClient,
-        base_model_names: &[String],
-        module: LoraModulePath,
-        load_inplace: bool,
-    ) -> Result<LoadedLora, LoadLoraError> {
-        let LoraModulePath {
-            name: lora_name,
-            path: lora_path,
-            base_model_name,
-            is_3d_lora_weight,
-        } = module;
-        if lora_name.trim().is_empty() {
-            bail_invalid_adapter!("lora_name must not be empty");
-        }
-        if lora_path.trim().is_empty() {
-            bail_invalid_adapter!("lora_path must not be empty");
-        }
+        let lora_path = validate_lora_path_access(&lora_path, allowed_prefixes.as_deref())?
+            .unwrap_or(lora_path);
         let _guard = self.update_lock.lock().await;
         if base_model_names.iter().any(|name| name == &lora_name) {
             return Err(LoadLoraError::BaseModelName { lora_name });
         }
-        let adapters = self.adapters.read().await;
-        let existing_lora_int_id = adapters.get(&lora_name).map(|adapter| adapter.lora_int_id);
+        let requests = self.requests.read().await;
+        let existing_lora_int_id = requests.get(&lora_name).map(|request| request.lora_int_id);
         if !load_inplace && existing_lora_int_id.is_some() {
             return Err(LoadLoraError::AlreadyLoaded { lora_name });
         }
 
         let lora_int_id = existing_lora_int_id
             .unwrap_or_else(|| self.id_counter.fetch_add(1, Ordering::Relaxed) + 1);
-        let adapter = LoadedLora {
-            lora_name: lora_name.clone(),
+        let lora_request = LoraRequest::new(
+            lora_name.clone(),
             lora_int_id,
             lora_path,
-            base_model_name,
-            is_3d_lora_weight,
-        };
-        drop(adapters);
-
-        let lora_request = LoraRequest {
             load_inplace,
-            ..adapter.to_request()
-        };
+            is_3d_lora_weight,
+        )
+        .map_err(LoadLoraError::InvalidRequest)?;
+        drop(requests);
+
         let loaded = engine_core_client.add_lora(&lora_request).await.map_err(|source| {
             LoadLoraError::Engine {
                 lora_name: lora_name.clone(),
@@ -294,8 +225,8 @@ impl LoraManager {
         if !loaded {
             return Err(LoadLoraError::NotLoaded { lora_name });
         }
-        self.adapters.write().await.insert(lora_name, adapter.clone());
-        Ok(adapter)
+        self.requests.write().await.insert(lora_name, lora_request.clone());
+        Ok(lora_request)
     }
 
     /// Remove one dynamic LoRA adapter from the engine and public model
@@ -305,39 +236,40 @@ impl LoraManager {
         engine_core_client: &EngineCoreClient,
         lora_name: &str,
         requested_lora_int_id: Option<u64>,
-    ) -> Result<LoadedLora, UnloadLoraError> {
+    ) -> Result<LoraRequest, UnloadLoraError> {
         let _guard = self.update_lock.lock().await;
-        let adapter = self.adapters.read().await.get(lora_name).cloned().ok_or_else(|| {
+        let lora_request = self.requests.read().await.get(lora_name).cloned().ok_or_else(|| {
             UnloadLoraError::NotFound {
                 lora_name: lora_name.to_string(),
             }
         })?;
 
         if let Some(actual) = requested_lora_int_id
-            && actual != adapter.lora_int_id
+            && actual != lora_request.lora_int_id
         {
             return Err(UnloadLoraError::IntIdMismatch {
                 lora_name: lora_name.to_string(),
-                expected: adapter.lora_int_id,
+                expected: lora_request.lora_int_id,
                 actual,
             });
         }
 
         let removed =
-            engine_core_client.remove_lora(adapter.lora_int_id).await.map_err(|source| {
-                UnloadLoraError::Engine {
-                    lora_name: adapter.lora_name.clone(),
+            engine_core_client
+                .remove_lora(lora_request.lora_int_id)
+                .await
+                .map_err(|source| UnloadLoraError::Engine {
+                    lora_name: lora_request.lora_name.clone(),
                     source,
-                }
-            })?;
+                })?;
         if !removed {
             return Err(UnloadLoraError::NotRemoved {
-                lora_name: adapter.lora_name,
-                lora_int_id: adapter.lora_int_id,
+                lora_name: lora_request.lora_name,
+                lora_int_id: lora_request.lora_int_id,
             });
         }
 
-        Ok(self.adapters.write().await.shift_remove(lora_name).unwrap_or(adapter))
+        Ok(self.requests.write().await.shift_remove(lora_name).unwrap_or(lora_request))
     }
 }
 

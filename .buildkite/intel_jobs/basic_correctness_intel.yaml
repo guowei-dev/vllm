@@ -1,9 +1,8 @@
-group: Basic Correctness Intel
+group: Basic Correctness
 depends_on:
   - image-build-xpu
 steps:
-- label: ":intel: (BMG) Sleep Mode"
-  key: xpu-sleep-mode
+- label: XPU Sleep Mode
   timeout_in_minutes: 45
   device: intel_gpu
   agent_tags:
@@ -18,12 +17,11 @@ steps:
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
   - vllm/
-  - tests/basic_correctness/memory/
-  - tests/basic_correctness/cpu_offload/
+  - tests/basic_correctness/test_cumem.py
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'cd tests &&
       export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-      pytest -v -s basic_correctness/cpu_offload &&
-      pytest -v -s basic_correctness/memory --deselect="tests/basic_correctness/memory/cumem/test_cumem.py::test_basic_cumem"'
+      pytest -v -s basic_correctness/test_cpu_offload.py &&
+      pytest -v -s basic_correctness/test_mem.py'

@@ -6,19 +6,16 @@ from __future__ import annotations
 
 import types
 from typing import cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from vllm.platforms import current_platform
 
-if not (
-    current_platform.is_rocm()
-    or (current_platform.is_cuda() and current_platform.has_device_capability(80))
-):
+if not (current_platform.is_cuda() and current_platform.has_device_capability(80)):
     pytest.skip(
-        reason="Fused GDN MTP decode requires ROCm or CUDA compute capability 8.0+.",
+        reason="Fused GDN MTP decode requires CUDA compute capability 8.0+.",
         allow_module_level=True,
     )
 
@@ -86,9 +83,7 @@ def _make_vllm_config():
         block_size=BLOCK_SIZE,
         hf_config_override={"linear_key_head_dim": K},
     )
-    config.additional_config = {
-        "gdn_prefill_backend": "triton" if current_platform.is_rocm() else "cutedsl"
-    }
+    config.additional_config = {"gdn_prefill_backend": "cutedsl"}
     config.cache_config.mamba_cache_mode = "none"
     config.speculative_config = SpeculativeConfig(
         method="ngram", num_speculative_tokens=NUM_SPEC
@@ -160,7 +155,7 @@ def _build_layer(
     ],
 )
 def test_fused_mtp_head_ratio_guard(num_v_heads: int, expected: bool) -> None:
-    if not qwen_gdn_linear_attn.supports_fused_mtp_decode():
+    if not hasattr(torch.ops._C, "fused_gdn_decode_post_conv_mtp"):
         pytest.skip("fused GDN decode MTP op is not built")
 
     layer = types.SimpleNamespace(
@@ -199,7 +194,7 @@ def test_fused_forward_uses_packed_entrypoint() -> None:
     ba = torch.randn(num_tokens, 2 * HV, dtype=torch.bfloat16, device=device)
     layer = types.SimpleNamespace(
         prefix=PREFIX,
-        enable_fused_gdn_spec_decode=True,
+        enable_fused_gdn_decode=True,
         norm=types.SimpleNamespace(
             weight=torch.empty(V, dtype=torch.bfloat16, device=device)
         ),
@@ -368,12 +363,14 @@ def test_fused_model_path_matches_reference(
     )
     context.no_compile_layers = {PREFIX: fused_layer}
     fused_out = torch.zeros_like(output_gate)
-    fused_mock = MagicMock(wraps=qwen_gdn_linear_attn.fused_mtp_decode_impl())
+    fused_op = qwen_gdn_linear_attn.ops.fused_gdn_decode_post_conv_mtp
     with (
         patch.object(qwen_gdn_linear_attn, "get_forward_context", return_value=context),
         patch.object(
-            qwen_gdn_linear_attn, "fused_mtp_decode_impl", return_value=fused_mock
-        ),
+            qwen_gdn_linear_attn.ops,
+            "fused_gdn_decode_post_conv_mtp",
+            wraps=fused_op,
+        ) as fused_mock,
     ):
         torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(
             mixed_qkvz.clone(),

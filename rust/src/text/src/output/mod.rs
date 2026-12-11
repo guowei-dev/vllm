@@ -3,13 +3,10 @@
 
 //! Output processing helpers shared by text and chat layers.
 
-pub use decoded::{
-    DecodedTextEvent, Finished, SampledDelta, TextDecodeOptions, decoded_text_event_stream,
-};
+pub use decoded::{DecodedTextEvent, Finished, TextDecodeOptions, decoded_text_event_stream};
 pub use logprobs::{
     DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTokenLogprob,
 };
-pub use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution};
 
 mod decoded;
 mod logprobs;
@@ -17,7 +14,6 @@ mod logprobs;
 use std::sync::Arc;
 
 use futures::{StreamExt as _, pin_mut};
-use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 
 use crate::{Error, FinishReason, Result, TextOutputStream};
 
@@ -31,14 +27,11 @@ pub struct CollectedTextOutput {
     pub token_ids: Vec<u32>,
     pub finish_reason: FinishReason,
     pub usage: vllm_llm::TokenUsage,
-    pub timestamps: vllm_llm::RequestTimestamps,
     /// Connector-specific KV transfer parameters for disaggregated serving.
     pub kv_transfer_params: Option<serde_json::Value>,
     /// Connector-specific encoder cache transfer parameters for disaggregated
     /// serving.
     pub ec_transfer_params: Option<serde_json::Value>,
-    /// Sampling support sets aligned with generated token positions.
-    pub sampling_mask: Option<SamplingMask>,
 }
 
 #[allow(clippy::manual_async_fn, reason = "specify `Send` bound")]
@@ -65,16 +58,13 @@ impl<T: TextOutputStream> T {
                         prompt_token_ids = start_prompt_token_ids;
                     }
                     DecodedTextEvent::TextDelta {
-                        decoded,
-                        sampled:
-                            SampledDelta {
-                                token_ids: delta_token_ids,
-                                logprobs: mut delta_logprobs,
-                            },
+                        delta,
+                        token_ids: delta_token_ids,
+                        logprobs: mut delta_logprobs,
                         finished,
                     } => {
                         if let Some(c) = collected.as_mut() {
-                            c.text.push_str(&decoded.text);
+                            c.text.push_str(&delta);
                             c.token_ids.extend(delta_token_ids);
                             if let Some(dlp) = delta_logprobs.as_mut() {
                                 if let Some(lp) = c.logprobs.as_mut() {
@@ -85,17 +75,15 @@ impl<T: TextOutputStream> T {
                             }
                         } else {
                             collected = Some(CollectedTextOutput {
-                                text: decoded.text,
+                                text: delta,
                                 prompt_token_ids: Arc::clone(&prompt_token_ids),
                                 prompt_logprobs: prompt_logprobs.take(),
                                 logprobs: delta_logprobs,
                                 token_ids: delta_token_ids,
-                                finish_reason: FinishReason::Error(None),
+                                finish_reason: FinishReason::Error,
                                 usage: vllm_llm::TokenUsage::default(),
-                                timestamps: vllm_llm::RequestTimestamps::default(),
                                 kv_transfer_params: None,
                                 ec_transfer_params: None,
-                                sampling_mask: None,
                             })
                         };
 
@@ -103,12 +91,8 @@ impl<T: TextOutputStream> T {
                             let mut collected = collected.unwrap();
                             collected.finish_reason = finished.finish_reason;
                             collected.usage = finished.usage;
-                            collected.timestamps = finished.timestamps;
-                            collected.kv_transfer_params =
-                                finished.kv_transfer_params.map(|value| *value);
-                            collected.ec_transfer_params =
-                                finished.ec_transfer_params.map(|value| *value);
-                            collected.sampling_mask = finished.sampling_mask;
+                            collected.kv_transfer_params = finished.kv_transfer_params;
+                            collected.ec_transfer_params = finished.ec_transfer_params;
                             return Ok(collected);
                         }
                     }
@@ -150,31 +134,29 @@ mod tests {
                 }),
             }),
             Ok(DecodedTextEvent::TextDelta {
-                decoded: DecodedText::unattributed("bc"),
-                sampled: SampledDelta {
-                    token_ids: vec![1, 2],
-                    logprobs: Some(DecodedLogprobs {
-                        positions: vec![
-                            DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "a".to_string(),
-                                    logprob: -0.2,
-                                    rank: 1,
-                                }],
-                            },
-                            DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "bc".to_string(),
-                                    logprob: -0.3,
-                                    rank: 1,
-                                }],
-                            },
-                        ],
-                    }),
-                },
-                finished: Some(Box::new(Finished {
+                delta: "bc".to_string(),
+                token_ids: vec![1, 2],
+                logprobs: Some(DecodedLogprobs {
+                    positions: vec![
+                        DecodedPositionLogprobs {
+                            entries: vec![DecodedTokenLogprob {
+                                token_id: 0,
+                                token: "a".to_string(),
+                                logprob: -0.2,
+                                rank: 1,
+                            }],
+                        },
+                        DecodedPositionLogprobs {
+                            entries: vec![DecodedTokenLogprob {
+                                token_id: 0,
+                                token: "bc".to_string(),
+                                logprob: -0.3,
+                                rank: 1,
+                            }],
+                        },
+                    ],
+                }),
+                finished: Some(Finished {
                     usage: vllm_llm::TokenUsage {
                         prompt_token_count: 2,
                         output_token_count: 2,
@@ -183,9 +165,7 @@ mod tests {
                     finish_reason: FinishReason::stop_eos(),
                     kv_transfer_params: None,
                     ec_transfer_params: None,
-                    sampling_mask: None,
-                    timestamps: Default::default(),
-                })),
+                }),
             }),
         ]);
 
@@ -239,66 +219,62 @@ mod tests {
                 prompt_logprobs: None,
             }),
             Ok(DecodedTextEvent::TextDelta {
-                decoded: DecodedText::unattributed("he"),
-                sampled: SampledDelta {
-                    token_ids: vec![1, 2],
-                    logprobs: Some(DecodedLogprobs {
-                        positions: vec![
-                            DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "h".to_string(),
-                                    logprob: -0.1,
-                                    rank: 1,
-                                }],
-                            },
-                            DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "e".to_string(),
-                                    logprob: -0.2,
-                                    rank: 1,
-                                }],
-                            },
-                        ],
-                    }),
-                },
+                delta: "he".to_string(),
+                token_ids: vec![1, 2],
+                logprobs: Some(DecodedLogprobs {
+                    positions: vec![
+                        DecodedPositionLogprobs {
+                            entries: vec![DecodedTokenLogprob {
+                                token_id: 0,
+                                token: "h".to_string(),
+                                logprob: -0.1,
+                                rank: 1,
+                            }],
+                        },
+                        DecodedPositionLogprobs {
+                            entries: vec![DecodedTokenLogprob {
+                                token_id: 0,
+                                token: "e".to_string(),
+                                logprob: -0.2,
+                                rank: 1,
+                            }],
+                        },
+                    ],
+                }),
                 finished: None,
             }),
             Ok(DecodedTextEvent::TextDelta {
-                decoded: DecodedText::unattributed("llo"),
-                sampled: SampledDelta {
-                    token_ids: vec![3, 4, 5],
-                    logprobs: Some(DecodedLogprobs {
-                        positions: vec![
-                            DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "l".to_string(),
-                                    logprob: -0.3,
-                                    rank: 1,
-                                }],
-                            },
-                            DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "l".to_string(),
-                                    logprob: -0.4,
-                                    rank: 1,
-                                }],
-                            },
-                            DecodedPositionLogprobs {
-                                entries: vec![DecodedTokenLogprob {
-                                    token_id: 0,
-                                    token: "o".to_string(),
-                                    logprob: -0.5,
-                                    rank: 1,
-                                }],
-                            },
-                        ],
-                    }),
-                },
-                finished: Some(Box::new(Finished {
+                delta: "llo".to_string(),
+                token_ids: vec![3, 4, 5],
+                logprobs: Some(DecodedLogprobs {
+                    positions: vec![
+                        DecodedPositionLogprobs {
+                            entries: vec![DecodedTokenLogprob {
+                                token_id: 0,
+                                token: "l".to_string(),
+                                logprob: -0.3,
+                                rank: 1,
+                            }],
+                        },
+                        DecodedPositionLogprobs {
+                            entries: vec![DecodedTokenLogprob {
+                                token_id: 0,
+                                token: "l".to_string(),
+                                logprob: -0.4,
+                                rank: 1,
+                            }],
+                        },
+                        DecodedPositionLogprobs {
+                            entries: vec![DecodedTokenLogprob {
+                                token_id: 0,
+                                token: "o".to_string(),
+                                logprob: -0.5,
+                                rank: 1,
+                            }],
+                        },
+                    ],
+                }),
+                finished: Some(Finished {
                     usage: vllm_llm::TokenUsage {
                         prompt_token_count: 2,
                         output_token_count: 5,
@@ -307,9 +283,7 @@ mod tests {
                     finish_reason: FinishReason::stop_eos(),
                     kv_transfer_params: None,
                     ec_transfer_params: None,
-                    sampling_mask: None,
-                    timestamps: Default::default(),
-                })),
+                }),
             }),
         ]);
 

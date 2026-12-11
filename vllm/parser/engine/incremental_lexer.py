@@ -5,7 +5,6 @@ tokens, with prefix-match buffering for ambiguous boundaries."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 
 import regex as re
@@ -285,9 +284,7 @@ class IncrementalLexer:
         return n
 
 
-def terminals_from_literals(
-    literals: Mapping[str, str | tuple[str, ...]],
-) -> list[TerminalDef]:
+def terminals_from_literals(literals: dict[str, str]) -> list[TerminalDef]:
     return [
         TerminalDef(
             name=name,
@@ -295,6 +292,5 @@ def terminals_from_literals(
             is_literal=True,
             literal=lit,
         )
-        for name, value in literals.items()
-        for lit in ((value,) if isinstance(value, str) else value)
+        for name, lit in literals.items()
     ]

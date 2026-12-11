@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 import pytest
 from packaging.version import Version
-from transformers import PreTrainedConfig
+from transformers import PretrainedConfig
 from transformers import __version__ as TRANSFORMERS_VERSION
 
 from vllm.config.model import ModelDType, TokenizerMode
@@ -127,7 +127,8 @@ class _HfExamplesInfo:
         check_min_version: bool = True,
         check_max_version: bool = True,
     ) -> str | None:
-        """If the installed transformers version does not meet the requirements,
+        """
+        If the installed transformers version does not meet the requirements,
         perform the given action.
         """
         if (
@@ -184,7 +185,9 @@ class _HfExamplesInfo:
         *,
         on_fail: Literal["error", "skip"],
     ) -> None:
-        """If the model is not available online, perform the given action."""
+        """
+        If the model is not available online, perform the given action.
+        """
         if not self.is_available_online:
             msg = "Model is not available online"
 
@@ -197,10 +200,6 @@ class _HfExamplesInfo:
 _TEXT_GENERATION_EXAMPLE_MODELS = {
     # [Decoder-only]
     "AfmoeForCausalLM": _HfExamplesInfo("arcee-ai/Trinity-Nano-Preview"),
-    "AliceAIForCausalLM": _HfExamplesInfo(
-        "yandex/AliceAI-Foundation-80B-A3B-Base",
-        trust_remote_code=True,
-    ),
     "ApertusForCausalLM": _HfExamplesInfo("swiss-ai/Apertus-8B-Instruct-2509"),
     "ArceeForCausalLM": _HfExamplesInfo("arcee-ai/AFM-4.5B-Base"),
     "AXK1ForCausalLM": _HfExamplesInfo("skt/A.X-K1", trust_remote_code=True),
@@ -215,12 +214,6 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     ),
     "BailingMoeV3ForCausalLM": _HfExamplesInfo(
         "inclusionAI/Ling-3.0-flash", trust_remote_code=True
-    ),
-    "BeamForCausalLM": _HfExamplesInfo(
-        "reflection/Beam-1.0-501B-A23B-NVFP4",
-        is_available_online=False,
-        # Include MoE in the reduced one-layer initialization test.
-        hf_overrides={"mlp_layer_types": ["sparse"]},
     ),
     "BloomForCausalLM": _HfExamplesInfo(
         "bigscience/bloom-560m", {"1b": "bigscience/bloomz-1b1"}
@@ -239,8 +232,13 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         "CohereLabs/c4ai-command-r7b-12-2024",
         trust_remote_code=True,
     ),
-    "Cohere2MoeForCausalLM": _HfExamplesInfo("CohereLabs/North-Mini-Code-1.0"),
-    "CwmForCausalLM": _HfExamplesInfo("facebook/cwm"),
+    "Cohere2MoeForCausalLM": _HfExamplesInfo(
+        "CohereLabs/North-Mini-Code",
+        trust_remote_code=True,
+        is_available_online=False,
+        min_transformers_version="5.9.0",
+    ),
+    "CwmForCausalLM": _HfExamplesInfo("facebook/cwm", min_transformers_version="4.58"),
     # FIXME: databricks/dbrx-instruct has been deleted
     "DbrxForCausalLM": _HfExamplesInfo(
         "databricks/dbrx-instruct", is_available_online=False
@@ -265,38 +263,17 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "DeepseekV4ForCausalLM": _HfExamplesInfo(
         "deepseek-ai/DeepSeek-V4-Flash", is_available_online=False
     ),
-    "DomynEdgeForCausalLM": _HfExamplesInfo(
-        "domyn/Domyn-Edge-Base",
-        trust_remote_code=True,
-        extras={"sft": "domyn/Domyn-Edge-SFT"},
-    ),
-    "DoryForCausalLM": _HfExamplesInfo(
-        "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16",
-        use_original_num_layers=True,
-        max_model_len=128,
-        hf_overrides={
-            "num_hidden_layers": 8,
-            "n_input_layers": 2,
-            "n_recurrent_layers": 4,
-            "n_output_layers": 2,
-            "n_recurrent_loops": 2,
-            "layer_types": ["sliding_attention", "mlp"] * 3 + ["full_attention", "mlp"],
-        },
-    ),
     "Ernie4_5ForCausalLM": _HfExamplesInfo("baidu/ERNIE-4.5-0.3B-PT"),
     "Ernie4_5_MoeForCausalLM": _HfExamplesInfo("baidu/ERNIE-4.5-21B-A3B-PT"),
     "ExaoneForCausalLM": _HfExamplesInfo(
         "LGAI-EXAONE/EXAONE-3.0-7.8B-Instruct", trust_remote_code=True
     ),
     "Exaone4ForCausalLM": _HfExamplesInfo("LGAI-EXAONE/EXAONE-4.0-32B"),
-    "ExaoneMoeForCausalLM": _HfExamplesInfo("LGAI-EXAONE/K-EXAONE-236B-A23B"),
-    "ExaoneMoEForCausalLM": _HfExamplesInfo(
-        "LGAI-EXAONE/K-EXAONE-236B-A23B",
-        hf_overrides={"architectures": ["ExaoneMoEForCausalLM"]},
+    "ExaoneMoeForCausalLM": _HfExamplesInfo(
+        "LGAI-EXAONE/K-EXAONE-236B-A23B", min_transformers_version="5.1.0"
     ),
     "FalconForCausalLM": _HfExamplesInfo("tiiuae/falcon-7b"),
     "FalconH1ForCausalLM": _HfExamplesInfo("tiiuae/Falcon-H1-0.5B-Base"),
-    "FlintForCausalLM": _HfExamplesInfo("RecursiveSI/flint", is_available_online=False),
     "FlexOlmoForCausalLM": _HfExamplesInfo("allenai/Flex-reddit-2x7B-1T"),
     "GemmaForCausalLM": _HfExamplesInfo("google/gemma-1.1-2b-it"),
     "Gemma2ForCausalLM": _HfExamplesInfo(
@@ -305,6 +282,7 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "Gemma3ForCausalLM": _HfExamplesInfo("google/gemma-3-1b-it"),
     "Gemma4ForCausalLM": _HfExamplesInfo(
         "google/gemma-4-E2B-it",
+        min_transformers_version="5.0.0",
     ),
     "Gemma3nForCausalLM": _HfExamplesInfo("google/gemma-3n-E2B-it"),
     "GlmForCausalLM": _HfExamplesInfo("zai-org/glm-4-9b-chat-hf"),
@@ -312,9 +290,11 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "Glm4MoeForCausalLM": _HfExamplesInfo("zai-org/GLM-4.5"),
     "Glm4MoeLiteForCausalLM": _HfExamplesInfo(
         "zai-org/GLM-4.7-Flash",
+        min_transformers_version="5.0.0",
     ),
-    "GlmMoeDsaForCausalLM": _HfExamplesInfo("zai-org/GLM-5", is_available_online=False),
-    "Glm5NextForCausalLM": _HfExamplesInfo("zai-org/GLM-5.3-Flash"),
+    "GlmMoeDsaForCausalLM": _HfExamplesInfo(
+        "zai-org/GLM-5", min_transformers_version="5.0.1", is_available_online=False
+    ),
     "GPT2LMHeadModel": _HfExamplesInfo("openai-community/gpt2"),
     "GPTBigCodeForCausalLM": _HfExamplesInfo(
         "bigcode/starcoder",
@@ -338,10 +318,15 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "GraniteMoeSharedForCausalLM": _HfExamplesInfo(
         "ibm-research/moe-7b-1b-active-shared-experts"
     ),
-    "GraniteMoeSWAForCausalLM": _HfExamplesInfo("ibm-granite/granite-swash-3b-a600m"),
-    "GraniteSWAForCausalLM": _HfExamplesInfo("ibm-granite/granite-swash-2b"),
+    "GraniteMoeSWAForCausalLM": _HfExamplesInfo(
+        "ibm-granite/granite-swash-3b-a600m", min_transformers_version="5.15.1"
+    ),
+    "GraniteSWAForCausalLM": _HfExamplesInfo(
+        "ibm-granite/granite-swash-2b", min_transformers_version="5.15.1"
+    ),
     "HrmTextForCausalLM": _HfExamplesInfo(
         "sapientinc/HRM-Text-1B",
+        min_transformers_version="5.9.0",
     ),
     "HunYuanDenseV1ForCausalLM": _HfExamplesInfo("tencent/Hunyuan-7B-Instruct"),
     "HunYuanMoEV1ForCausalLM": _HfExamplesInfo("tencent/Hunyuan-A13B-Instruct"),
@@ -350,6 +335,7 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "HYV4ForCausalLM": _HfExamplesInfo("tencent/Hy4-preview", trust_remote_code=True),
     "HyperCLOVAXForCausalLM": _HfExamplesInfo(
         "naver-hyperclovax/HyperCLOVAX-SEED-Think-14B",
+        min_transformers_version="5.9.0",
     ),
     "InklingForCausalLM": _HfExamplesInfo(
         "thinkingmachines/Inkling-NVFP4",
@@ -369,7 +355,9 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "IQuestLoopCoderForCausalLM": _HfExamplesInfo(
         "IQuestLab/IQuest-Coder-V1-40B-Loop-Instruct", trust_remote_code=True
     ),
-    "Jais2ForCausalLM": _HfExamplesInfo("inceptionai/Jais-2-8B-Chat"),
+    "Jais2ForCausalLM": _HfExamplesInfo(
+        "inceptionai/Jais-2-8B-Chat", min_transformers_version="4.58"
+    ),
     "JambaForCausalLM": _HfExamplesInfo(
         "ai21labs/AI21-Jamba-1.5-Mini",
         extras={
@@ -377,21 +365,14 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "random": "ai21labs/Jamba-tiny-random",
         },
     ),
-    "K2HorizonForCausalLM": _HfExamplesInfo(
-        "IFM/K2-Horizon-36B",
-        trust_remote_code=True,
-        is_available_online=False,
-    ),
     "KimiLinearForCausalLM": _HfExamplesInfo(
         "moonshotai/Kimi-Linear-48B-A3B-Instruct", trust_remote_code=True
-    ),
-    "Kolibri1ForCausalLM": _HfExamplesInfo(
-        "Aleph-Alpha/Kolibri-1", min_transformers_version="5.20.0"
     ),
     "LagunaForCausalLM": _HfExamplesInfo("poolside/Laguna-XS.2"),
     "Lfm2ForCausalLM": _HfExamplesInfo("LiquidAI/LFM2-1.2B"),
     "Lfm2MoeForCausalLM": _HfExamplesInfo(
         "LiquidAI/LFM2-8B-A1B",
+        min_transformers_version="5.0.0",
         use_original_num_layers=True,
         # Initialize at least one MoE layer
         hf_overrides={"num_hidden_layers": 4},
@@ -412,9 +393,12 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "Llama4ForCausalLM": _HfExamplesInfo(
         "meta-llama/Llama-4-Scout-17B-16E-Instruct",
     ),
-    "LongcatFlashForCausalLM": _HfExamplesInfo("meituan-longcat/LongCat-Flash-Chat"),
+    "LongcatFlashForCausalLM": _HfExamplesInfo(
+        "meituan-longcat/LongCat-Flash-Chat", trust_remote_code=True
+    ),
     "LongcatFlashNgramForCausalLM": _HfExamplesInfo(
         "meituan-longcat/LongCat-Flash-Lite",
+        trust_remote_code=True,
         # Shrink the ~62GB n-gram tables (ngram_vocab_size_ratio * vocab_size)
         # so the dummy-weight init test fits in CI memory.
         hf_overrides={"ngram_vocab_size_ratio": 1},
@@ -435,6 +419,7 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     ),
     "MiniCPM4ForCausalLM": _HfExamplesInfo(
         "openbmb/MiniCPM4.1-8B",
+        min_transformers_version="4.56",
         max_transformers_version="4.57",
         transformers_version_reason={
             "hf": "HF remote code imports removed `is_torch_fx_available`; "
@@ -459,10 +444,7 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     ),
     "MixtralForCausalLM": _HfExamplesInfo(
         "mistralai/Mixtral-8x7B-Instruct-v0.1",
-        {
-            "tiny": "axolotl-ai-co/tiny-mixtral-30m",
-            "tiny-random": "TitanML/tiny-mixtral",
-        },
+        {"tiny": "TitanML/tiny-mixtral"},
     ),
     "NemotronForCausalLM": _HfExamplesInfo("nvidia/Minitron-8B-Base"),
     "NemotronHForCausalLM": _HfExamplesInfo(
@@ -473,18 +455,13 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         trust_remote_code=True,
         is_available_online=False,
     ),
-    "NanbeigeForCausalLM": _HfExamplesInfo(
-        "Nanbeige/Nanbeige4.2-3B",
-        trust_remote_code=True,
-    ),
     "OlmoForCausalLM": _HfExamplesInfo("allenai/OLMo-1B-hf"),
     "Olmo2ForCausalLM": _HfExamplesInfo("allenai/OLMo-2-0425-1B"),
     "Olmo3ForCausalLM": _HfExamplesInfo("allenai/Olmo-3-7B-Instruct"),
     "OlmoHybridForCausalLM": _HfExamplesInfo("allenai/Olmo-Hybrid-7B"),
     "OlmoeForCausalLM": _HfExamplesInfo("allenai/OLMoE-1B-7B-0924-Instruct"),
     "OPTForCausalLM": _HfExamplesInfo(
-        "facebook/opt-125m",
-        {"350m": "facebook/opt-350m", "1b": "facebook/opt-iml-max-1.3b"},
+        "facebook/opt-125m", {"1b": "facebook/opt-iml-max-1.3b"}
     ),
     "OrionForCausalLM": _HfExamplesInfo(
         "OrionStarAI/Orion-14B-Chat", trust_remote_code=True
@@ -536,6 +513,7 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "Qwen3NextForCausalLM": _HfExamplesInfo(
         "Qwen/Qwen3-Next-80B-A3B-Instruct",
         extras={"tiny-random": "tiny-random/qwen3-next-moe"},
+        min_transformers_version="4.56.3",
     ),
     "Rnj1ForCausalLM": _HfExamplesInfo(
         "EssentialAI/rnj-1-instruct",
@@ -554,9 +532,9 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         is_available_online=True,
         max_transformers_version="5.3",
         transformers_version_reason={
-            "hf": (
-                "Transformers v5.4 removed the ignore_keys param from "
-                "validate_rope(); vLLM patches validate_rope() and is unaffected"
+            "vllm": (
+                "vllm upgraded transformers above v5.4 where "
+                "validate_rope() no longer accepts ignore_keys param"
             )
         },
     ),
@@ -577,11 +555,6 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         hf_overrides={"num_hidden_layers": 4},
     ),
     "Step3TextForCausalLM": _HfExamplesInfo("stepfun-ai/step3", trust_remote_code=True),
-    "Step5ForCausalLM": _HfExamplesInfo(
-        "stepfun-ai/Step-5-Preview",
-        # Published checkpoints wrap the text model in Step5ForConditionalGeneration.
-        is_available_online=False,
-    ),
     "SolarForCausalLM": _HfExamplesInfo(
         "upstage/solar-pro-preview-instruct", trust_remote_code=True
     ),
@@ -619,10 +592,6 @@ _EMBEDDING_EXAMPLE_MODELS = {
         trust_remote_code=True,
         hf_overrides={"model_type": "deepseek_v3", "auto_map": None},
     ),
-    "EmbeddingGemma2Model": _HfExamplesInfo(
-        "google/embeddinggemma-2",
-        is_available_online=False,
-    ),
     "Gemma2Model": _HfExamplesInfo("BAAI/bge-multilingual-gemma2"),
     "Gemma3TextModel": _HfExamplesInfo("google/embeddinggemma-300m"),
     "GteModel": _HfExamplesInfo(
@@ -636,9 +605,6 @@ _EMBEDDING_EXAMPLE_MODELS = {
     "JinaEmbeddingsV5Model": _HfExamplesInfo(
         "jinaai/jina-embeddings-v5-text-small",
         trust_remote_code=True,
-    ),
-    "Lfm2BidirectionalModel": _HfExamplesInfo(
-        "LiquidAI/LFM2.5-Embedding-350M",
     ),
     "LlamaModel": _HfExamplesInfo("llama", is_available_online=False),
     "LlamaBidirectionalModel": _HfExamplesInfo(
@@ -701,13 +667,7 @@ _LATE_INTERACTION_EXAMPLE_MODELS = {
     "ColModernVBertForRetrieval": _HfExamplesInfo(
         "ModernVBERT/colmodernvbert-merged",
     ),
-    "ColUltraVBertForRetrieval": _HfExamplesInfo(
-        "athrael-soju/ColUltraVBERT",
-        # Later revisions declare the UltraVBertModel architecture instead.
-        revision="509adbab61b71da0484b20f3baf718e15219d761",
-    ),
     "ColPaliForRetrieval": _HfExamplesInfo("vidore/colpali-v1.3-hf"),
-    "ModernVBertModel": _HfExamplesInfo("ModernVBERT/colmodernvbert-merged"),
     "ColQwen3": _HfExamplesInfo(
         "TomoroAI/tomoro-colqwen3-embed-4b", trust_remote_code=True
     ),
@@ -752,6 +712,7 @@ _TOKEN_CLASSIFICATION_EXAMPLE_MODELS = {
     ),
     "OpenAIPrivacyFilterForTokenClassification": _HfExamplesInfo(
         "openai/privacy-filter",
+        min_transformers_version="5.6.0.dev0",
     ),
     "RobertaForTokenClassification": _HfExamplesInfo(
         "Jean-Baptiste/roberta-large-ner-english"
@@ -764,17 +725,6 @@ _TOKEN_CLASSIFICATION_EXAMPLE_MODELS = {
 _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
     "BertForSequenceClassification": _HfExamplesInfo(
         "cross-encoder/ms-marco-MiniLM-L-6-v2"
-    ),
-    "D3ForSequenceClassification": _HfExamplesInfo(
-        "vllm-sr/d3-edge",
-        extras={
-            "d3": "vllm-sr/d3",
-            "d3-flash": "vllm-sr/d3-flash",
-            "d3-mini": "vllm-sr/d3-mini",
-            "d3-nano": "vllm-sr/d3-nano",
-            "d3-lite": "vllm-sr/d3-lite",
-        },
-        max_model_len=4096,
     ),
     "GPT2ForSequenceClassification": _HfExamplesInfo(
         "nie3e/sentiment-polish-gpt2-small"
@@ -831,24 +781,15 @@ _AUTOMATIC_CONVERTED_MODELS = {
 
 _MULTIMODAL_EXAMPLE_MODELS = {
     # [Decoder-only]
-    "Alpamayo2Super": _HfExamplesInfo("nvidia/Alpamayo2-Super", max_model_len=8192),
     "AriaForConditionalGeneration": _HfExamplesInfo("rhymes-ai/Aria"),
     "AudioFlamingo3ForConditionalGeneration": _HfExamplesInfo(
-        "nvidia/audio-flamingo-3-hf"
-    ),
-    "BagelForConditionalGeneration": _HfExamplesInfo("ByteDance-Seed/BAGEL-7B-MoT"),
-    "BailingMoeV3VLForConditionalGeneration": _HfExamplesInfo(
-        "inclusionAI/Ling-3.0-flash-VL",
-        trust_remote_code=True,
-        is_available_online=True,
-        use_original_num_layers=True,
-        hf_overrides={
-            "text_config": {
-                "num_hidden_layers": 6,
-                "layer_types": ["linear_attention"] * 5 + ["full_attention"],
-            }
+        "nvidia/audio-flamingo-3-hf",
+        min_transformers_version="5.3.0",
+        transformers_version_reason={
+            "vllm": "Needs https://github.com/huggingface/transformers/pull/43538"
         },
     ),
+    "BagelForConditionalGeneration": _HfExamplesInfo("ByteDance-Seed/BAGEL-7B-MoT"),
     "BeeForConditionalGeneration": _HfExamplesInfo(
         "Open-Bee/Bee-8B-RL",
         trust_remote_code=True,
@@ -857,25 +798,28 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "Salesforce/blip2-opt-2.7b",
         extras={"6b": "Salesforce/blip2-opt-6.7b"},
     ),
-    "ClefFlashForJointSchema": _HfExamplesInfo(
-        "Cloudflare/clef-flash",
-        max_model_len=4096,
-    ),
     "Cohere2VisionForConditionalGeneration": _HfExamplesInfo(
         "CohereLabs/command-a-vision-07-2025",
         extras={"command-a-plus": "CohereLabs/command-a-plus-05-2026-bf16"},
-    ),
-    "CohereCompassForConditionalGeneration": _HfExamplesInfo(
-        "CohereLabs/North-Micro-Vision-Instruct",
+        min_transformers_version="5.9.0",
     ),
     "Cosmos3ForConditionalGeneration": _HfExamplesInfo(
         "nvidia/Cosmos3-Nano",
         extras={"super": "nvidia/Cosmos3-Super"},
         max_model_len=4096,
+        min_transformers_version="4.57",
     ),
     "Cosmos3EdgeForConditionalGeneration": _HfExamplesInfo(
         "nvidia/Cosmos3-Edge",
         max_model_len=4096,
+        min_transformers_version="5.15",
+        use_original_num_layers=True,
+        hf_overrides={
+            "text_config": {
+                "num_hidden_layers": 2,
+                "hybrid_override_pattern": "*-",
+            }
+        },
     ),
     "DeepseekVLV2ForCausalLM": _HfExamplesInfo(
         "deepseek-ai/deepseek-vl2-tiny",
@@ -888,12 +832,6 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "DeepseekOCR2ForCausalLM": _HfExamplesInfo(
         "deepseek-ai/DeepSeek-OCR-2",
-    ),
-    "DeepseekV4ForConditionalGeneration": _HfExamplesInfo(
-        "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp",
-    ),
-    "DeepseekV41ForCausalLM": _HfExamplesInfo(
-        "deepseek-ai/DeepSeek-V4.1-Flash",
     ),
     "Dots3NoteForCausalLM": _HfExamplesInfo(
         "dots-studio/dots3-note-prev",
@@ -917,14 +855,25 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "Exaone4_5_ForConditionalGeneration": _HfExamplesInfo(
         "LGAI-EXAONE/EXAONE-4.5-33B",
+        min_transformers_version="5.6.0",
     ),
     "FireRedASR2ForConditionalGeneration": _HfExamplesInfo(
         "allendou/FireRedASR2-LLM-vllm",
         trust_remote_code=True,
+        max_transformers_version="5.1",
+        transformers_version_reason={
+            "vllm": "Incompatible with transformers v5.2+ "
+            "(dict object has no attribute '__name__').",
+        },
     ),
     "FunASRForConditionalGeneration": _HfExamplesInfo(
-        "FunAudioLLM/Fun-ASR-Nano-2512-vllm",
+        "allendou/Fun-ASR-Nano-2512-vllm",
         trust_remote_code=True,
+        max_transformers_version="5.1",
+        transformers_version_reason={
+            "vllm": "Incompatible with transformers v5.2+ "
+            "(dict object has no attribute '__name__').",
+        },
     ),
     "FunAudioChatForConditionalGeneration": _HfExamplesInfo(
         "funaudiochat", is_available_online=False
@@ -936,14 +885,19 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "Gemma4ForConditionalGeneration": _HfExamplesInfo(
         "google/gemma-4-E2B-it",
+        min_transformers_version="5.5.0",
     ),
+    # TODO: update min_transformers_version when Gemma4 Unified lands in
+    # a stable transformers release.
     "Gemma4UnifiedForConditionalGeneration": _HfExamplesInfo(
         "google/gemma-4-12B-it",
+        min_transformers_version="5.8.0",
         is_available_online=False,
     ),
     "Gemma3nForConditionalGeneration": _HfExamplesInfo("google/gemma-3n-E2B-it"),
     "GlmAsrForConditionalGeneration": _HfExamplesInfo(
         "zai-org/GLM-ASR-Nano-2512",
+        min_transformers_version="5.0.0",
     ),
     "Granite4VisionForConditionalGeneration": _HfExamplesInfo(
         "ibm-granite/granite-vision-4.1-4b",
@@ -956,6 +910,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "GraniteSpeechPlusForConditionalGeneration": _HfExamplesInfo(
         "ibm-granite/granite-speech-4.1-2b-plus",
+        min_transformers_version="5.8.0",
     ),
     "GLM4VForCausalLM": _HfExamplesInfo(
         "zai-org/glm-4v-9b",
@@ -969,8 +924,8 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "Glm4vMoeForConditionalGeneration": _HfExamplesInfo("zai-org/GLM-4.5V"),
     "GlmOcrForConditionalGeneration": _HfExamplesInfo(
         "zai-org/GLM-OCR",
+        min_transformers_version="5.1.0",
     ),
-    "Glm5NextForConditionalGeneration": _HfExamplesInfo("zai-org/GLM-5.3-Flash"),
     "H2OVLChatModel": _HfExamplesInfo(
         "h2oai/h2ovl-mississippi-800m",
         trust_remote_code=True,
@@ -981,10 +936,10 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "HCXVisionV2ForCausalLM": _HfExamplesInfo(
         "naver-hyperclovax/HyperCLOVAX-SEED-Think-32B",
         trust_remote_code=True,
-        revision="a6cdfd3464d1b767259cad23e164eaf39d3e3960",
     ),
     "HunYuanVLForConditionalGeneration": _HfExamplesInfo(
         "tencent/HunyuanOCR",
+        min_transformers_version="5.13",
     ),
     "Idefics3ForConditionalGeneration": _HfExamplesInfo(
         "HuggingFaceM4/Idefics3-8B-Llama3",
@@ -1002,6 +957,11 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         extras={"0.2-2B-Preview": "PerceptronAI/Isaac-0.2-2B-Preview"},
         max_transformers_version="4.57",
         transformers_version_reason={
+            "vllm": (
+                "Custom Isaac code is not compatible with Transformers v5. "
+                "The model should be upstreamed to Transformers for "
+                "long-term support."
+            ),
             "hf": (
                 "Isaac's remote model and processor code import or configure "
                 "APIs that changed in Transformers v5."
@@ -1011,13 +971,20 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "InternS1ForConditionalGeneration": _HfExamplesInfo(
         "internlm/Intern-S1",
         trust_remote_code=True,
+        max_transformers_version="4.57",
+        transformers_version_reason={
+            "vllm": "Custom tokenizer code is not compatible with Transformers v5."
+        },
     ),
     "InternS1ProForConditionalGeneration": _HfExamplesInfo(
         "internlm/Intern-S1-Pro",
         trust_remote_code=True,
         max_transformers_version="5.14.1",
         transformers_version_reason={
-            "hf": "Remote modeling code imports `OutputRecorder`, removed in v5."
+            "vllm": (
+                "Remote video processor code imports "
+                "`BASE_VIDEO_PROCESSOR_DOCSTRING`, removed in Transformers 5.15."
+            )
         },
     ),
     "InternS2MobiusForConditionalGeneration": _HfExamplesInfo(
@@ -1085,6 +1052,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "Lfm2VlForConditionalGeneration": _HfExamplesInfo(
         "LiquidAI/LFM2-VL-450M",
+        min_transformers_version="5.0.0",
     ),
     "Llama4ForConditionalGeneration": _HfExamplesInfo(
         "meta-llama/Llama-4-Scout-17B-16E-Instruct",
@@ -1132,11 +1100,6 @@ _MULTIMODAL_EXAMPLE_MODELS = {
             "hf": "Custom processor code is not compatible with Transformers v5."
         },
     ),
-    "MiniCPMOcrForConditionalGeneration": _HfExamplesInfo(
-        "openbmb/MiniCPM-OCR-1.0",
-        min_transformers_version="5.19.0",
-        is_available_online=False,
-    ),
     "MiniCPMV": _HfExamplesInfo(
         "openbmb/MiniCPM-Llama3-V-2_5",
         extras={
@@ -1156,11 +1119,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "MiniCPMV4_6ForConditionalGeneration": _HfExamplesInfo(
         "openbmb/MiniCPM-V-4_6",
-    ),
-    "MiniCPMV4_7ForConditionalGeneration": _HfExamplesInfo(
-        "openbmb/MiniCPM-V-4_7",
-        min_transformers_version="5.18.0",
-        is_available_online=False,
+        min_transformers_version="5.7.0",
     ),
     "MiniMaxM3SparseForConditionalGeneration": _HfExamplesInfo(
         "MiniMaxAI/MiniMax-M3",
@@ -1207,6 +1166,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "Molmo2ForConditionalGeneration": _HfExamplesInfo(
         "allenai/Molmo2-8B",
         extras={"olmo": "allenai/Molmo2-O-7B"},
+        min_transformers_version="4.51",
         trust_remote_code=True,
         # required by current PrefixLM implementation
         max_num_batched_tokens=31872,
@@ -1216,10 +1176,6 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "MuseGlimmerForCausalLM": _HfExamplesInfo(
         "meta-models/Muse-Glimmer-30B",
-    ),
-    "MuseSparkForConditionalGeneration": _HfExamplesInfo(
-        "meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
-        is_available_online=False,
     ),
     "NVLM_D": _HfExamplesInfo("nvidia/NVLM-D-72B", trust_remote_code=True),
     "Llama_Nemotron_Nano_VL": _HfExamplesInfo(
@@ -1242,7 +1198,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         # NemotronH layers are constructed via `hybrid_override_pattern`
         use_original_num_layers=True,
         hf_overrides={
-            "vision_config": PreTrainedConfig(
+            "vision_config": PretrainedConfig(
                 args={
                     "min_num_patches": 1,
                     "max_num_patches": 12,
@@ -1268,10 +1224,9 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "OpenCUAForConditionalGeneration": _HfExamplesInfo(
         "xlangai/OpenCUA-7B",
         trust_remote_code=True,
-        revision="refs/pr/10",
         max_transformers_version="4.57",
         transformers_version_reason={
-            "hf": "Remote modeling code is not compatible with Transformers v5."
+            "vllm": "Tokenizer cannot be initialised in Transformers v5."
         },
     ),
     "OpenPanguVLForConditionalGeneration": _HfExamplesInfo(
@@ -1306,15 +1261,19 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         trust_remote_code=True,
         max_transformers_version="4.57",
         transformers_version_reason={
-            "hf": "HF remote code reads `is_parallelizable`, which was removed "
-            "in Transformers v5."
+            "vllm": "Custom processor code is not compatible with Transformers v5."
         },
     ),
     "Ovis2_6ForCausalLM": _HfExamplesInfo(
         "AIDC-AI/Ovis2.6-2B", is_available_online=False, trust_remote_code=True
     ),
     "Ovis2_6_MoeForCausalLM": _HfExamplesInfo(
-        "AIDC-AI/Ovis2.6-30B-A3B", trust_remote_code=True
+        "AIDC-AI/Ovis2.6-30B-A3B",
+        trust_remote_code=True,
+        max_transformers_version="4.57",
+        transformers_version_reason={
+            "vllm": "Custom processor code is not compatible with Transformers v5."
+        },
     ),
     "PaddleOCRVLForConditionalGeneration": _HfExamplesInfo(
         "PaddlePaddle/PaddleOCR-VL",
@@ -1336,7 +1295,15 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "Phi4ForCausalLMV": _HfExamplesInfo(
         "microsoft/Phi-4-reasoning-vision-15B",
         trust_remote_code=True,
-        revision="refs/pr/8",
+        max_transformers_version="5.3",
+        transformers_version_reason={
+            "vllm": (
+                "vllm upgraded transformers above v5.4 where HF model "
+                "custom code uses siglip2 internals "
+                "(filter_out_non_signature_kwargs) removed "
+                "by huggingface/transformers#43514"
+            )
+        },
     ),
     "Phi4MMForCausalLM": _HfExamplesInfo(
         "microsoft/Phi-4-multimodal-instruct", trust_remote_code=True
@@ -1351,6 +1318,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "QianfanOCRForConditionalGeneration": _HfExamplesInfo(
         "baidu/Qianfan-OCR",
+        min_transformers_version="5.6.0",
     ),
     "Qwen2AudioForConditionalGeneration": _HfExamplesInfo(
         "Qwen/Qwen2-Audio-7B-Instruct"
@@ -1365,10 +1333,12 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "Qwen3VLForConditionalGeneration": _HfExamplesInfo(
         "Qwen/Qwen3-VL-4B-Instruct",
         max_model_len=4096,
+        min_transformers_version="4.57",
     ),
     "Qwen3VLMoeForConditionalGeneration": _HfExamplesInfo(
         "Qwen/Qwen3-VL-30B-A3B-Instruct",
         max_model_len=4096,
+        min_transformers_version="4.57",
     ),
     "Qwen3_5ForConditionalGeneration": _HfExamplesInfo(
         "Qwen/Qwen3.5-0.8B",
@@ -1386,28 +1356,24 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "Qwen3OmniMoeForConditionalGeneration": _HfExamplesInfo(
         "Qwen/Qwen3-Omni-30B-A3B-Instruct",
         max_model_len=4096,
-    ),
-    "ClefOmniForJointSchema": _HfExamplesInfo(
-        "Cloudflare/clef-omni",
-        max_model_len=4096,
+        min_transformers_version="4.57",
     ),
     "Qwen3ASRForConditionalGeneration": _HfExamplesInfo(
         "Qwen/Qwen3-ASR-0.6B",
         max_model_len=4096,
+        min_transformers_version="4.57",
     ),
     "Qwen3ASRRealtimeGeneration": _HfExamplesInfo(
         "Qwen/Qwen3-ASR-0.6B",
         max_model_len=4096,
+        min_transformers_version="4.57",
         hf_overrides={"architectures": ["Qwen3ASRRealtimeGeneration"]},
     ),
     "Qwen3ASRForcedAlignerForTokenClassification": _HfExamplesInfo(
         "Qwen/Qwen3-ForcedAligner-0.6B",
         max_model_len=4096,
+        min_transformers_version="4.57",
         hf_overrides={"architectures": ["Qwen3ASRForcedAlignerForTokenClassification"]},
-    ),
-    "RadioMBartPrefixForCausalLM": _HfExamplesInfo(
-        "nvidia/Nemotron-3.5-Parse",
-        trust_remote_code=True,
     ),
     "RForConditionalGeneration": _HfExamplesInfo("YannQi/R-4B", trust_remote_code=True),
     "SkyworkR1VChatModel": _HfExamplesInfo(
@@ -1423,12 +1389,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         },
     ),
     "SmolVLMForConditionalGeneration": _HfExamplesInfo(
-        "HuggingFaceTB/SmolVLM2-2.2B-Instruct",
-        max_transformers_version="5.19",
-        transformers_version_reason={
-            "hf": "HF SmolVLM inputs_merger splits image features by patch_size in "
-            "5.20, fixed by https://github.com/huggingface/transformers/pull/49725"
-        },
+        "HuggingFaceTB/SmolVLM2-2.2B-Instruct"
     ),
     "Step3VLForConditionalGeneration": _HfExamplesInfo(
         "stepfun-ai/step3",
@@ -1454,26 +1415,13 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         # ``dummy_hf_overrides``) to avoid OOM during init.
         hf_overrides={"text_config": {"num_hidden_layers": 4, "moe_num_experts": 8}},
     ),
-    "Step5ForConditionalGeneration": _HfExamplesInfo(
-        "stepfun-ai/Step-5-Preview",
-        use_original_num_layers=True,
-        max_model_len=4096,
-        # Retain three SWA dense layers and the first DSA MoE layer.
-        hf_overrides={
-            "text_config": {
-                "num_hidden_layers": 4,
-                "moe_num_experts": 8,
-                "moe_layer_list": [3],
-                "moe_layers_enum": "3",
-            },
-        },
-    ),
     "UltravoxModel": _HfExamplesInfo(
         "fixie-ai/ultravox-v0_5-llama-3_2-1b",
         trust_remote_code=True,
     ),
     "VibeVoiceAsrForConditionalGeneration": _HfExamplesInfo(
         "microsoft/VibeVoice-ASR-HF",
+        min_transformers_version="5.13.0",
     ),
     "VoxtralForConditionalGeneration": _HfExamplesInfo(
         "mistralai/Voxtral-Mini-3B-2507",
@@ -1489,9 +1437,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "CohereLabs/cohere-transcribe-03-2026", trust_remote_code=True
     ),
     "NemotronParseForConditionalGeneration": _HfExamplesInfo(
-        "nvidia/NVIDIA-Nemotron-Parse-v1.2",
-        extras={"2.0": "nvidia/NVIDIA-Nemotron-Parse-2.0"},
-        trust_remote_code=True,
+        "nvidia/NVIDIA-Nemotron-Parse-v1.2", trust_remote_code=True
     ),
     "WhisperForConditionalGeneration": _HfExamplesInfo(
         "openai/whisper-large-v3-turbo",
@@ -1503,6 +1449,16 @@ _MULTIMODAL_EXAMPLE_MODELS = {
 
 
 _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
+    # [Medusa]
+    "MedusaModel": _HfExamplesInfo(
+        "JackFram/llama-68m", speculative_model="abhigoyal/vllm-medusa-llama-68m-random"
+    ),
+    # Temporarily disabled.
+    # TODO(woosuk): Re-enable this once the MLP Speculator is supported in V1.
+    # "MLPSpeculatorPreTrainedModel": _HfExamplesInfo(
+    #     "JackFram/llama-160m",
+    #     speculative_model="ibm-ai-platform/llama-160m-accelerator"
+    # ),
     # [DFlash]
     "DFlashDraftModel": _HfExamplesInfo(
         "Qwen/Qwen3-4B",
@@ -1511,13 +1467,6 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         max_model_len=8192,  # Reduce max len to ensure test runs in low-VRAM CI env
         max_num_seqs=32,
     ),
-    # LiLiCorr checkpoints are not published yet.
-    "LiLiCorrDraftModel": _HfExamplesInfo(
-        "Qwen/Qwen3-8B",
-        speculative_model="LiLiCorrDraftModel",
-        is_available_online=False,
-        use_original_num_layers=True,
-    ),
     "DFlash2DraftModel": _HfExamplesInfo(
         "Qwen/Qwen3.8-27B",
         speculative_model="z-lab/Qwen3.8-27B-DFlash2",
@@ -1525,12 +1474,6 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         use_original_num_layers=True,
         max_model_len=8192,
         max_num_seqs=32,
-    ),
-    "DFlash2BeamDraftModel": _HfExamplesInfo(
-        "reflection/Beam-1.0-501B-A23B-NVFP4",
-        speculative_model="reflection/Beam-1.0-501B-A23B-DFlash2",
-        is_available_online=False,
-        use_original_num_layers=True,
     ),
     "DFlashLagunaForCausalLM": _HfExamplesInfo(
         "poolside/Laguna-XS-2.1-NVFP4",
@@ -1545,6 +1488,7 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         use_original_num_layers=True,  # DFlash requires all layers
         max_model_len=8192,  # Reduce for CI
         max_num_seqs=32,
+        min_transformers_version="4.56.3",  # Required for Qwen3Next
     ),
     "MuseGlimmerAssistantModel": _HfExamplesInfo(
         "meta-models/Muse-Glimmer-30B",
@@ -1558,29 +1502,10 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         max_model_len=8192,  # Reduce max len to ensure test runs in low-VRAM CI env
         max_num_seqs=32,
     ),
-    # [XPress]
-    "Qwen3XPressModel": _HfExamplesInfo(
-        "Qwen/Qwen3-8B",
-        speculative_model="UIUC-SSAIL/Qwen3-8B-XPress-b16",
-        use_original_num_layers=True,  # The refiner reads aux hidden states
-        max_num_seqs=16,  # XPress sizes a [max_num_seqs * block, vocab] scratch
-    ),
-    "DFlashQwen3XPressModel": _HfExamplesInfo(
-        "Qwen/Qwen3-8B",
-        speculative_model="UIUC-SSAIL/Qwen3-8B-XPress-b16",
-        use_original_num_layers=True,  # The refiner reads aux hidden states
-        max_num_seqs=16,  # XPress sizes a [max_num_seqs * block, vocab] scratch
-    ),
     # [DSpark]
     "DSparkDraftModel": _HfExamplesInfo(
         "deepseek-ai/DeepSeek-V4-Pro-DSpark",
         speculative_model="deepseek-ai/DeepSeek-V4-Pro-DSpark",  # draft in mtp.*
-        is_available_online=False,
-        use_original_num_layers=True,  # DSpark has >1 draft block
-    ),
-    "DSparkV41DraftModel": _HfExamplesInfo(
-        "deepseek-ai/DeepSeek-V4.1-Flash",
-        speculative_model="deepseek-ai/DeepSeek-V4.1-Flash",  # draft in mtp.*
         is_available_online=False,
         use_original_num_layers=True,  # DSpark has >1 draft block
     ),
@@ -1590,11 +1515,6 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         use_original_num_layers=True,  # DSpark has >1 draft block
         trust_remote_code=True,
         # FIXME: Investigate the NVML failure in CI.
-        is_available_online=False,
-    ),
-    "MuseSparkDSparkModel": _HfExamplesInfo(
-        "meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
-        speculative_model="Inferact/Muse-Spark-Open-DSpark",
         is_available_online=False,
     ),
     "Qwen3DSparkModel": _HfExamplesInfo(
@@ -1608,6 +1528,7 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         speculative_model="Qwen/Qwen3-Omni-30B-A3B-DSpark",
         is_available_online=False,
         use_original_num_layers=True,
+        min_transformers_version="4.57",
     ),
     "Gemma4DSparkModel": _HfExamplesInfo(
         "google/gemma-4-12B-it",
@@ -1768,6 +1689,7 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         "google/gemma-4-E4B-it",
         speculative_model="google/gemma-4-E4B-it-assistant",
         trust_remote_code=True,
+        min_transformers_version="5.8.0",
     ),
     "ErnieMTPModel": _HfExamplesInfo(
         "baidu/ERNIE-4.5-21B-A3B-PT",
@@ -1777,11 +1699,13 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
     "ExaoneMoeMTP": _HfExamplesInfo(
         "LGAI-EXAONE/K-EXAONE-236B-A23B",
         speculative_model="LGAI-EXAONE/K-EXAONE-236B-A23B",
+        min_transformers_version="5.1.0",
         enable_prefix_caching=False,
     ),
     "Exaone4_5_MTP": _HfExamplesInfo(
         "LGAI-EXAONE/EXAONE-4.5-33B",
         speculative_model="LGAI-EXAONE/EXAONE-4.5-33B",
+        min_transformers_version="5.6.0",
     ),
     "ExtractHiddenStatesModel": _HfExamplesInfo(
         "Qwen/Qwen3-8B",
@@ -1794,14 +1718,13 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
     "Glm4MoeLiteMTPModel": _HfExamplesInfo(
         "zai-org/GLM-4.7-Flash",
         speculative_model="zai-org/GLM-4.7-Flash",
+        min_transformers_version="5.0.0",
     ),
     "GlmOcrMTPModel": _HfExamplesInfo(
         "zai-org/GLM-OCR",
         speculative_model="zai-org/GLM-OCR",
-    ),
-    "Glm5NextMTPModel": _HfExamplesInfo(
-        "zai-org/GLM-5.3-Flash",
-        speculative_model="zai-org/GLM-5.3-Flash",
+        is_available_online=False,
+        min_transformers_version="5.1.0",
     ),
     "HYV3MTPModel": _HfExamplesInfo(
         "tencent/Hy3-preview",
@@ -1833,6 +1756,7 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
     ),
     "LongCatFlashMTPModel": _HfExamplesInfo(
         "meituan-longcat/LongCat-Flash-Chat",
+        trust_remote_code=True,
         speculative_model="meituan-longcat/LongCat-Flash-Chat",
     ),
     "MiMoMTPModel": _HfExamplesInfo(
@@ -1867,13 +1791,9 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         trust_remote_code=True,
         is_available_online=False,
     ),
-    "ParseAuxMTPModel": _HfExamplesInfo(
-        "nvidia/Nemotron-3.5-Parse",
-        speculative_model="nvidia/Nemotron-3.5-Parse",
-        speculative_method="mtp",
-        trust_remote_code=True,
+    "Qwen3NextMTP": _HfExamplesInfo(
+        "Qwen/Qwen3-Next-80B-A3B-Instruct", min_transformers_version="4.56.3"
     ),
-    "Qwen3NextMTP": _HfExamplesInfo("Qwen/Qwen3-Next-80B-A3B-Instruct"),
     "Qwen3_5MTP": _HfExamplesInfo(
         "Qwen/Qwen3.5-0.8B",
         speculative_model="Qwen/Qwen3.5-0.8B",
@@ -1891,41 +1811,32 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         hf_overrides={"num_hidden_layers": 4},
         is_available_online=False,
     ),
-    "Step5MTP": _HfExamplesInfo(
-        "stepfun-ai/Step-5-Preview",
-        speculative_model="stepfun-ai/Step-5-Preview",
-        speculative_method="mtp",
-        is_available_online=False,
-    ),
 }
 
 _TRANSFORMERS_BACKEND_MODELS = {
-    "TransformersEmbeddingModel": _HfExamplesInfo("BAAI/bge-base-en-v1.5"),
+    "TransformersEmbeddingModel": _HfExamplesInfo(
+        "BAAI/bge-base-en-v1.5", min_transformers_version="5.0.0"
+    ),
     "TransformersForSequenceClassification": _HfExamplesInfo(
         "papluca/xlm-roberta-base-language-detection",
+        min_transformers_version="5.0.0",
     ),
     "TransformersForCausalLM": _HfExamplesInfo(
         "hmellor/Ilama-3.2-1B", trust_remote_code=True
     ),
     "TransformersMultiModalForCausalLM": _HfExamplesInfo("BAAI/Emu3-Chat-hf"),
-    "TransformersMoEForCausalLM": _HfExamplesInfo("allenai/OLMoE-1B-7B-0924"),
-    "TransformersForMTP": _HfExamplesInfo(
-        "zai-org/GLM-4.5",
-        speculative_model="zai-org/GLM-4.5",
-        speculative_method="mtp",
-        # TODO: Use a dense model once one opts into the Transformers MTP standard
-        is_available_online=False,
-    ),
-    "TransformersMoEForMTP": _HfExamplesInfo(
-        "zai-org/GLM-4.5",
-        speculative_model="zai-org/GLM-4.5",
-        speculative_method="mtp",
+    "TransformersMoEForCausalLM": _HfExamplesInfo(
+        "allenai/OLMoE-1B-7B-0924", min_transformers_version="5.0.0"
     ),
     "TransformersMultiModalMoEForCausalLM": _HfExamplesInfo(
-        "Qwen/Qwen3-VL-30B-A3B-Instruct"
+        "Qwen/Qwen3-VL-30B-A3B-Instruct", min_transformers_version="5.0.0"
     ),
-    "TransformersMoEEmbeddingModel": _HfExamplesInfo("Qwen/Qwen3-30B-A3B"),
-    "TransformersMoEForSequenceClassification": _HfExamplesInfo("Qwen/Qwen3-30B-A3B"),
+    "TransformersMoEEmbeddingModel": _HfExamplesInfo(
+        "Qwen/Qwen3-30B-A3B", min_transformers_version="5.0.0"
+    ),
+    "TransformersMoEForSequenceClassification": _HfExamplesInfo(
+        "Qwen/Qwen3-30B-A3B", min_transformers_version="5.0.0"
+    ),
     "TransformersMultiModalEmbeddingModel": _HfExamplesInfo("google/gemma-3-4b-it"),
     "TransformersMultiModalForSequenceClassification": _HfExamplesInfo(
         "google/gemma-3-4b-it"

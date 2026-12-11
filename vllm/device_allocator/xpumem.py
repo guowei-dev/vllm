@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-from vllm.device_allocator import DEFERRABLE_TAGS, AllocationData, HandleType
+from vllm.device_allocator import AllocationData, HandleType
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import PIN_MEMORY
 
@@ -116,7 +116,6 @@ class XpuMemAllocator:
     Sleep will offload selected payloads to CPU or discard and unmap XPU
     physical memory. Wake-up remaps physical memory back to the same
     reserved virtual address and restores payload.
-
     """
 
     instance: "XpuMemAllocator | None" = None
@@ -145,8 +144,7 @@ class XpuMemAllocator:
     def __init__(self):
         self.pointer_to_data: dict[int, AllocationData] = {}
         self.current_tag: str = XpuMemAllocator.default_tag
-        self.allocator_and_pools: dict[str, list[Any]] = {}
-        self._pending_allocators: list[Any] = []
+        self.allocator_and_pools: dict[str, Any] = {}
         self.python_malloc_callback = self._python_malloc_callback
         self.python_free_callback = self._python_free_callback
 
@@ -268,11 +266,7 @@ class XpuMemAllocator:
         for ptr, data in self.pointer_to_data.items():
             if not data.is_asleep:
                 continue
-            if (
-                tags is not None
-                and data.tag not in tags
-                and data.tag in DEFERRABLE_TAGS
-            ):
+            if tags is not None and data.tag not in tags:
                 continue
             create_and_allocate(data.handle)
             data.is_asleep = False
@@ -292,17 +286,24 @@ class XpuMemAllocator:
             data.cpu_backup_tensor = None
 
     def release_pools(self) -> None:
-        """Release pools, retaining allocators until their allocations are freed."""
-        if not self.allocator_and_pools and not self._pending_allocators:
+        """Drop Python references to MemPool/pluggable allocators eagerly.
+
+        This prevents pool destruction from being deferred to interpreter
+        finalization, which can happen after parts of XPU runtime are already
+        torn down.
+        """
+        if not self.allocator_and_pools:
             return
 
-        pool_entries = [e for es in self.allocator_and_pools.values() for e in es]
+        # Note: keep allocators alive while MemPool objects are destroyed.
+        # MemPool teardown may invoke allocator virtual methods (e.g. raw_delete)
+        # when releasing cached blocks. If allocator wrappers are dropped first,
+        # C++ can hit "pure virtual method called" during shutdown.
+        pool_entries = list(self.allocator_and_pools.values())
         self.allocator_and_pools.clear()
 
         mem_pools = [entry[0] for entry in pool_entries]
-        # Live tensors can outlast their MemPool wrappers. Keep allocators alive
-        # across calls so deferred frees cannot invoke a destroyed allocator.
-        self._pending_allocators.extend(entry[1] for entry in pool_entries)
+        allocators = [entry[1] for entry in pool_entries]
         pool_entries.clear()
 
         xpu_sync = getattr(torch.xpu, "synchronize", None)
@@ -312,14 +313,12 @@ class XpuMemAllocator:
             except Exception:
                 logger.debug("torch.xpu.synchronize() failed during release_pools")
 
+        # Phase 1: drop MemPool refs while allocators are still strongly held.
         mem_pools.clear()
         gc.collect()
-        torch.xpu.empty_cache()
 
-        # Free callbacks remove allocation records, including cached blocks.
-        # If any remain, a later release_pools() call must retry this cleanup.
-        if not self.pointer_to_data:
-            self._pending_allocators.clear()
+        # Phase 2: now it is safe to release allocator wrappers.
+        allocators.clear()
 
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):
@@ -333,8 +332,7 @@ class XpuMemAllocator:
                 self.python_malloc_callback,
                 self.python_free_callback,
             ) as data:
-                # Keep every entry's pool alive (pytorch/pytorch#146431).
-                self.allocator_and_pools.setdefault(tag, []).append(data)
+                self.allocator_and_pools[tag] = data
                 yield
         finally:
             self.current_tag = old_tag

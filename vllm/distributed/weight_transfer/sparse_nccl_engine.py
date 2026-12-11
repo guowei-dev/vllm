@@ -11,9 +11,10 @@ from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, ClassVar, Self
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
+from typing_extensions import Self
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -30,8 +31,6 @@ from vllm.distributed.weight_transfer.base import (
 )
 from vllm.distributed.weight_transfer.nccl_common import (
     NCCLWeightTransferInitInfo,
-    build_worker_init_payload,
-    run_trainer_rendezvous,
     worker_init_process_group,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
@@ -113,7 +112,8 @@ class SparseNCCLWeightTransferUpdateInfo(WeightTransferUpdateInfo):
 class SparseNCCLWeightTransferEngine(
     WeightTransferEngine[NCCLWeightTransferInitInfo, SparseNCCLWeightTransferUpdateInfo]
 ):
-    """Sparse weight transfer engine using NCCL.
+    """
+    Sparse weight transfer engine using NCCL.
 
     Receives checkpoint-coordinate patches broadcast from the trainer and applies
     them through the model's native weight loader. Sparse updates modify initialized
@@ -187,7 +187,6 @@ class SparseNCCLWeightTransferEngine(
 
     def shutdown(self) -> None:
         if self.model_update_group is not None:
-            self.model_update_group.destroy()
             self.model_update_group = None
 
 
@@ -231,10 +230,6 @@ class SparseNCCLTrainerWeightTransferEngine(
         self.model_update_group: PyNcclCommunicator | None = None
 
     @classmethod
-    def _build_worker_init_payload(cls, init_info: SparseNCCLTrainerInitInfo) -> dict:
-        return build_worker_init_payload(init_info)
-
-    @classmethod
     def trainer_init(
         cls,
         init_info: SparseNCCLTrainerInitInfo,
@@ -246,13 +241,27 @@ class SparseNCCLTrainerWeightTransferEngine(
         if not engine.is_sender:
             return engine
 
-        payload = cls._build_worker_init_payload(init_info)
-        run_trainer_rendezvous(
-            init_worker=lambda: engine.client.init_weight_transfer_engine(payload),
-            init_trainer=lambda: setattr(
-                engine, "model_update_group", open_trainer_endpoint(init_info)
-            ),
+        # Workers sit at rank_offset 1, after the single trainer sender rank 0.
+        # Sparse transfers are never packed, so the worker keeps the unpacked
+        # defaults on its init info.
+        worker_init_info = NCCLWeightTransferInitInfo(
+            master_address=init_info.master_address,
+            master_port=init_info.master_port,
+            rank_offset=1,
+            world_size=init_info.world_size,
         )
+
+        # The inference workers block inside init_weight_transfer_engine waiting
+        # for the NCCL rendezvous, so we kick that off on a side thread while we
+        # open the trainer endpoint (rank 0); both sides must rendezvous together.
+        with ThreadPoolExecutor(max_workers=1) as exe:
+            future = exe.submit(
+                engine.client.init_weight_transfer_engine, asdict(worker_init_info)
+            )
+            # Open the trainer endpoint as NCCL rank 0 on the current device
+            # (the init info satisfies the helper's rendezvous protocol).
+            engine.model_update_group = open_trainer_endpoint(init_info)
+            future.result()  # surface any inference-side init error
 
         return engine
 
@@ -358,10 +367,8 @@ class SparseNCCLTrainerWeightTransferEngine(
         than relying on same-stream ordering. See
         `NCCLTrainerWeightTransferEngine._post_send_sync` for why there is no
         cross-rank barrier."""
-        if torch.accelerator.is_available():
-            torch.accelerator.current_stream().synchronize()
+        if torch.cuda.is_available():
+            torch.cuda.current_stream().synchronize()
 
     def shutdown(self) -> None:
-        if self.model_update_group is not None:
-            self.model_update_group.destroy()
-            self.model_update_group = None
+        self.model_update_group = None
